@@ -111,11 +111,41 @@ export async function changedFilesBetween(repoPath: string, baseCommit: string, 
     .filter(Boolean);
 }
 
-export async function fastForwardBranch(repoPath: string, branchName: string, expectedOldHead: string, newHead: string): Promise<void> {
-  const result = await runGit(repoPath, ["update-ref", `refs/heads/${branchName}`, newHead, expectedOldHead]);
+export async function getStatusPorcelain(repoPath: string): Promise<string> {
+  const result = await runGit(repoPath, ["status", "--porcelain"]);
   if (result.code !== 0) {
-    throw new Error(result.stderr || `Failed to update ${branchName}`);
+    throw new Error(result.stderr || "Failed to read worktree status");
   }
+  return result.stdout;
+}
+
+export async function ensureCleanWorktree(repoPath: string): Promise<void> {
+  const status = await getStatusPorcelain(repoPath);
+  if (status.trim()) {
+    throw new Error(`Repository has uncommitted changes: ${repoPath}`);
+  }
+}
+
+export async function mergeRefs(repoPath: string, refs: string[]): Promise<void> {
+  if (refs.length === 0) {
+    return;
+  }
+  const result = await runGit(repoPath, ["merge", "--no-edit", ...refs]);
+  if (result.code !== 0) {
+    throw new Error(result.stderr || "Failed to merge refs");
+  }
+}
+
+export async function fastForwardCurrentBranch(repoPath: string, targetCommit: string): Promise<void> {
+  const result = await runGit(repoPath, ["merge", "--ff-only", targetCommit]);
+  if (result.code !== 0) {
+    throw new Error(result.stderr || "Failed to fast-forward current branch");
+  }
+}
+
+export async function isAncestor(repoPath: string, ancestor: string, descendant: string): Promise<boolean> {
+  const result = await runGit(repoPath, ["merge-base", "--is-ancestor", ancestor, descendant]);
+  return result.code === 0;
 }
 
 export async function branchExists(repoPath: string, ref: string): Promise<boolean> {

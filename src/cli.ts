@@ -59,13 +59,28 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (command === "task" && subcommand === "resume") {
+    console.log(JSON.stringify(await client.post(`/api/tasks/${rest[0]}/resume`), null, 2));
+    return;
+  }
+
+  if (command === "task" && subcommand === "fork") {
+    console.log(JSON.stringify(await client.post(`/api/tasks/${rest[0]}/fork`), null, 2));
+    return;
+  }
+
+  if (command === "task" && subcommand === "session") {
+    console.log(JSON.stringify(await client.get(`/api/tasks/${rest[0]}/session`), null, 2));
+    return;
+  }
+
   if (command === "review" && subcommand === "request") {
     const [proposalId = "", ...goalParts] = rest;
     const goal = goalParts.join(" ").trim() || `Review proposal ${proposalId}`;
-    const proposal = (await client.get(`/api/proposals/${proposalId}`)) as { sourceTaskId?: string };
+    const proposal = (await client.get(`/api/proposals/${proposalId}`)) as { sourceTaskId?: string; repoPath?: string };
     const result = await client.post("/api/tasks", {
       type: "review",
-      repoPath: repoRoot,
+      repoPath: proposal.repoPath ?? repoRoot,
       goal,
       proposalId,
       parentTaskId: proposal.sourceTaskId
@@ -104,6 +119,11 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (command === "recovery" && subcommand === "show") {
+    console.log(JSON.stringify(await client.get("/api/recovery"), null, 2));
+    return;
+  }
+
   if (command === "objection" && subcommand === "list") {
     console.log(JSON.stringify(await client.get("/api/objections"), null, 2));
     return;
@@ -124,6 +144,11 @@ async function main(): Promise<void> {
 
   if (command === "canon" && subcommand === "versions") {
     console.log(JSON.stringify(await client.get("/api/canon"), null, 2));
+    return;
+  }
+
+  if (command === "lock" && subcommand === "list") {
+    console.log(JSON.stringify(await client.get("/api/repo-locks"), null, 2));
     return;
   }
 

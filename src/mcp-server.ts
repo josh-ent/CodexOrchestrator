@@ -30,6 +30,21 @@ const tools = [
   },
   { name: "list_tasks", description: "List orchestrator tasks", inputSchema: { type: "object", properties: {} } },
   { name: "get_task", description: "Get task by id", inputSchema: { type: "object", properties: { taskId: { type: "string" } }, required: ["taskId"] } },
+  {
+    name: "get_session_state",
+    description: "Get session state by task id",
+    inputSchema: { type: "object", properties: { taskId: { type: "string" } }, required: ["taskId"] }
+  },
+  {
+    name: "resume_task",
+    description: "Resume a task session",
+    inputSchema: { type: "object", properties: { taskId: { type: "string" } }, required: ["taskId"] }
+  },
+  {
+    name: "fork_task",
+    description: "Bootstrap a replacement task session",
+    inputSchema: { type: "object", properties: { taskId: { type: "string" } }, required: ["taskId"] }
+  },
   { name: "list_proposals", description: "List proposals", inputSchema: { type: "object", properties: {} } },
   {
     name: "approve_proposal",
@@ -52,7 +67,9 @@ const tools = [
     }
   },
   { name: "get_canon_versions", description: "Get canon index", inputSchema: { type: "object", properties: {} } },
-  { name: "get_scheduler_status", description: "Get scheduler status", inputSchema: { type: "object", properties: {} } }
+  { name: "get_scheduler_status", description: "Get scheduler status", inputSchema: { type: "object", properties: {} } },
+  { name: "list_repo_locks", description: "List repository locks", inputSchema: { type: "object", properties: {} } },
+  { name: "get_recovery_status", description: "Get recovery status", inputSchema: { type: "object", properties: {} } }
 ];
 
 function respond(payload: unknown): void {
@@ -67,6 +84,12 @@ async function handleToolCall(name: string, args: Record<string, unknown> | unde
       return await client.get("/api/tasks");
     case "get_task":
       return await client.get(`/api/tasks/${String(args?.taskId ?? "")}`);
+    case "get_session_state":
+      return await client.get(`/api/tasks/${String(args?.taskId ?? "")}/session`);
+    case "resume_task":
+      return await client.post(`/api/tasks/${String(args?.taskId ?? "")}/resume`);
+    case "fork_task":
+      return await client.post(`/api/tasks/${String(args?.taskId ?? "")}/fork`);
     case "list_proposals":
       return await client.get("/api/proposals");
     case "approve_proposal":
@@ -84,6 +107,10 @@ async function handleToolCall(name: string, args: Record<string, unknown> | unde
       return await client.get("/api/canon");
     case "get_scheduler_status":
       return await client.get("/api/scheduler");
+    case "list_repo_locks":
+      return await client.get("/api/repo-locks");
+    case "get_recovery_status":
+      return await client.get("/api/recovery");
     default:
       throw new Error(`Unknown tool ${name}`);
   }

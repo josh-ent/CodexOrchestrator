@@ -1,5 +1,8 @@
 export type TaskType = "implement" | "review" | "merge";
 export type TaskState = "queued" | "waiting" | "running" | "succeeded" | "failed" | "cancelled" | "stale";
+export type SessionMode = "start" | "resume" | "bootstrap";
+export type SessionState = "idle" | "starting" | "running" | "paused" | "completed" | "failed";
+export type RecoveryStatus = "none" | "reattached" | "resumed" | "bootstrapped" | "stale" | "failed";
 export type ProposalState =
   | "draft"
   | "under_review"
@@ -96,6 +99,13 @@ export interface TaskRecord {
   proposalId: string | null;
   workerPid: number | null;
   worktreePath: string | null;
+  sessionId: string | null;
+  sessionMode: SessionMode;
+  sessionState: SessionState;
+  resumeParentSessionId: string | null;
+  lastCheckpointAt: string | null;
+  lastSeenPid: number | null;
+  recoveryStatus: RecoveryStatus;
   refreshCount: number;
   canonVersionsSeen: Record<string, string>;
   objectionState: "none" | "concern" | "formal_objection";
@@ -110,6 +120,7 @@ export interface TaskRecord {
 export interface ProposalRecord {
   id: string;
   sourceTaskId: string;
+  repoPath: string;
   taskRef: string;
   headCommit: string;
   baseCommit: string;
@@ -182,6 +193,34 @@ export interface LeaseRecord {
   mode: string;
   holderId: string;
   expiresAt: string;
+}
+
+export interface RepoLockRecord {
+  repoPath: string;
+  holderTaskId: string;
+  lockFilePath: string;
+  acquiredAt: string;
+}
+
+export interface SessionHostStatus {
+  taskId: string;
+  mode: SessionMode;
+  state: SessionState;
+  hostPid: number;
+  sessionId: string | null;
+  updatedAt: string;
+  startedAt: string;
+  exitCode: number | null;
+  error: string | null;
+  lastMessagePath: string;
+  eventPath: string;
+  logPath: string;
+}
+
+export interface SessionWorkerEvent {
+  type: "checkpoint" | "canon_refresh" | "concern" | "formal_objection" | "progress" | "session_state";
+  timestamp?: string;
+  payload: Record<string, unknown>;
 }
 
 export interface CreateTaskInput {

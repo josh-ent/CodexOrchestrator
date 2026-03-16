@@ -1,4 +1,4 @@
-import type { MergeBatchRecord, ObjectionRecord, ProposalRecord, SchedulerStatus, TaskRecord } from "./types.js";
+import type { MergeBatchRecord, ObjectionRecord, ProposalRecord, RepoLockRecord, SchedulerStatus, TaskRecord } from "./types.js";
 
 function escapeHtml(value: string): string {
   return value
@@ -22,6 +22,7 @@ export function renderDashboard(params: {
   proposals: ProposalRecord[];
   objections: ObjectionRecord[];
   mergeBatches: MergeBatchRecord[];
+  repoLocks: RepoLockRecord[];
 }): string {
   return `<!doctype html>
 <html>
@@ -49,13 +50,13 @@ export function renderDashboard(params: {
     </div>
     <h2>Tasks</h2>
     ${table(
-      ["ID", "Type", "State", "Priority", "Urgent", "Goal", "Ref", "Updated"],
+      ["ID", "Type", "State", "Session", "Recovery", "Goal", "Ref", "Updated"],
       params.tasks.slice(0, 40).map((task) => [
         `<code>${escapeHtml(task.id)}</code>`,
         escapeHtml(task.type),
         escapeHtml(task.state),
-        String(task.priority),
-        task.urgent ? "yes" : "no",
+        escapeHtml(`${task.sessionMode}/${task.sessionState}`),
+        escapeHtml(task.recoveryStatus),
         escapeHtml(task.goal),
         escapeHtml(task.taskRef ?? ""),
         escapeHtml(task.updatedAt)
@@ -96,6 +97,15 @@ export function renderDashboard(params: {
         escapeHtml(objection.status),
         escapeHtml(objection.summary),
         escapeHtml(objection.managerDisposition ?? "")
+      ])
+    )}
+    <h2>Repo Locks</h2>
+    ${table(
+      ["Repo", "Holder Task", "Acquired"],
+      params.repoLocks.slice(0, 40).map((lock) => [
+        escapeHtml(lock.repoPath),
+        `<code>${escapeHtml(lock.holderTaskId)}</code>`,
+        escapeHtml(lock.acquiredAt)
       ])
     )}
   </body>

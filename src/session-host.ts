@@ -1,0 +1,179 @@
+import fs from "node:fs";
+import path from "node:path";
+import process from "node:process";
+import { spawn } from "node:child_process";
+import type { SessionHostStatus, SessionMode } from "./types.js";
+
+interface Args {
+  mode: SessionMode;
+  taskId: string;
+  worktreePath: string;
+  promptPath: string;
+  statusPath: string;
+  eventPath: string;
+  logPath: string;
+  lastMessagePath: string;
+  workerCommand: string;
+  workerArgs: string[];
+  sessionId: string | null;
+}
+
+function requireArg(args: Record<string, string>, key: string): string {
+  const value = args[key];
+  if (!value) {
+    throw new Error(`Missing required argument --${key}`);
+  }
+  return value;
+}
+
+function parseArgs(argv: string[]): Args {
+  const parsed: Record<string, string> = {};
+  for (let index = 0; index < argv.length; index += 2) {
+    const key = argv[index];
+    const value = argv[index + 1];
+    if (!key?.startsWith("--") || value === undefined) {
+      throw new Error(`Invalid arguments: ${argv.join(" ")}`);
+    }
+    parsed[key.slice(2)] = value;
+  }
+  return {
+    mode: requireArg(parsed, "mode") as SessionMode,
+    taskId: requireArg(parsed, "task-id"),
+    worktreePath: requireArg(parsed, "worktree-path"),
+    promptPath: requireArg(parsed, "prompt-path"),
+    statusPath: requireArg(parsed, "status-path"),
+    eventPath: requireArg(parsed, "event-path"),
+    logPath: requireArg(parsed, "log-path"),
+    lastMessagePath: requireArg(parsed, "last-message-path"),
+    workerCommand: requireArg(parsed, "worker-command"),
+    workerArgs: parsed["worker-args-json"] ? (JSON.parse(parsed["worker-args-json"]) as string[]) : [],
+    sessionId: parsed["session-id"] ?? null
+  };
+}
+
+function writeStatus(statusPath: string, status: SessionHostStatus): void {
+  fs.mkdirSync(path.dirname(statusPath), { recursive: true });
+  fs.writeFileSync(statusPath, JSON.stringify(status, null, 2));
+}
+
+function appendLog(logPath: string, value: string): void {
+  fs.mkdirSync(path.dirname(logPath), { recursive: true });
+  fs.appendFileSync(logPath, value);
+}
+
+function buildCommand(args: Args): string[] {
+  if (args.mode === "resume") {
+    if (!args.sessionId) {
+      throw new Error("Resume mode requires session id");
+    }
+    return [...args.workerArgs, "exec", "resume", args.sessionId, "-", "--json", "-o", args.lastMessagePath];
+  }
+  return [
+    ...args.workerArgs,
+    "exec",
+    "-",
+    "--json",
+    "-C",
+    args.worktreePath,
+    "-s",
+    "workspace-write",
+    "-a",
+    "never",
+    "-o",
+    args.lastMessagePath
+  ];
+}
+
+async function main(): Promise<void> {
+  const args = parseArgs(process.argv.slice(2));
+  const prompt = fs.readFileSync(args.promptPath, "utf8");
+  fs.mkdirSync(path.dirname(args.logPath), { recursive: true });
+  fs.mkdirSync(path.dirname(args.lastMessagePath), { recursive: true });
+  fs.mkdirSync(path.dirname(args.eventPath), { recursive: true });
+  if (!fs.existsSync(args.eventPath)) {
+    fs.writeFileSync(args.eventPath, "");
+  }
+  fs.writeFileSync(args.logPath, "");
+
+  let sessionId = args.sessionId;
+  const startedAt = new Date().toISOString();
+  const baseStatus: SessionHostStatus = {
+    taskId: args.taskId,
+    mode: args.mode,
+    state: "starting",
+    hostPid: process.pid,
+    sessionId,
+    updatedAt: startedAt,
+    startedAt,
+    exitCode: null,
+    error: null,
+    lastMessagePath: args.lastMessagePath,
+    eventPath: args.eventPath,
+    logPath: args.logPath
+  };
+  writeStatus(args.statusPath, baseStatus);
+
+  const child = spawn(args.workerCommand, buildCommand(args), {
+    cwd: args.worktreePath,
+    stdio: ["pipe", "pipe", "pipe"]
+  });
+
+  child.stdin.write(prompt);
+  child.stdin.end();
+
+  let stdoutBuffer = "";
+
+  const update = (state: SessionHostStatus["state"], extra?: Partial<SessionHostStatus>): void => {
+    writeStatus(args.statusPath, {
+      ...baseStatus,
+      sessionId,
+      state,
+      updatedAt: new Date().toISOString(),
+      ...extra
+    });
+  };
+
+  child.stdout.on("data", (chunk) => {
+    const text = String(chunk);
+    appendLog(args.logPath, text);
+    stdoutBuffer += text;
+    const lines = stdoutBuffer.split("\n");
+    stdoutBuffer = lines.pop() ?? "";
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed) {
+        continue;
+      }
+      try {
+        const event = JSON.parse(trimmed) as Record<string, unknown>;
+        if (event.type === "thread.started" && typeof event.thread_id === "string") {
+          sessionId = event.thread_id;
+          update("running");
+          continue;
+        }
+        if (event.type === "turn.started") {
+          update("running");
+        }
+      } catch {
+        continue;
+      }
+    }
+  });
+
+  child.stderr.on("data", (chunk) => {
+    appendLog(args.logPath, String(chunk));
+  });
+
+  child.on("error", (error) => {
+    update("failed", { error: String(error), exitCode: -1 });
+  });
+
+  child.on("close", (code) => {
+    update(code === 0 ? "completed" : "failed", { exitCode: code ?? 0, error: code === 0 ? null : `worker exited with ${code ?? 0}` });
+  });
+}
+
+void main().catch((error) => {
+  process.stderr.write(`${String(error)}\n`);
+  process.exitCode = 1;
+});

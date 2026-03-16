@@ -1,10 +1,25 @@
 import fs from "node:fs";
 import path from "node:path";
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import process from "node:process";
+import { spawn, type ChildProcess } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { CanonService } from "./canon.js";
 import { loadConfig, type OrchestratorConfig } from "./config.js";
 import { OrchestratorDb } from "./db.js";
-import { changedFilesBetween, commitAll, createWorktree, ensureGitRepo, fastForwardBranch, getCurrentBranch, getHeadCommit, removeWorktree } from "./git.js";
+import {
+  changedFilesBetween,
+  commitAll,
+  createWorktree,
+  ensureCleanWorktree,
+  ensureGitRepo,
+  fastForwardCurrentBranch,
+  getCurrentBranch,
+  getHeadCommit,
+  isAncestor,
+  mergeRefs,
+  removeWorktree,
+  runCommand
+} from "./git.js";
 import { chooseNextTask, getSchedulerStatus } from "./scheduler.js";
 import type {
   CanonIndex,
@@ -12,21 +27,33 @@ import type {
   MergeBatchRecord,
   ObjectionRecord,
   ProposalRecord,
+  RepoLockRecord,
   ResolveObjectionInput,
   ReviewReportRecord,
   ReviewWorkerResult,
   SchedulerStatus,
+  SessionHostStatus,
+  SessionMode,
+  SessionWorkerEvent,
   TaskEventRecord,
   TaskRecord,
   WorkerResult
 } from "./types.js";
-import { ensureWorkerSchema } from "./worker-schema.js";
-import { createId, nowIso, overlapScore, unique } from "./util.js";
+import { createId, hashText, nowIso, overlapScore, unique } from "./util.js";
 
 interface RunningProcess {
-  child: ChildProcessWithoutNullStreams;
-  logPath: string;
+  child: ChildProcess;
 }
+
+interface RuntimePaths {
+  promptPath: string;
+  statusPath: string;
+  eventPath: string;
+  logPath: string;
+  lastMessagePath: string;
+}
+
+const ACTIVE_TASK_STATES = ["queued", "waiting", "running"] as const;
 
 export class Orchestrator {
   readonly config: OrchestratorConfig;
@@ -42,13 +69,14 @@ export class Orchestrator {
     fs.mkdirSync(this.config.dataDir, { recursive: true });
     fs.mkdirSync(this.config.worktreeRoot, { recursive: true });
     fs.mkdirSync(this.config.logsRoot, { recursive: true });
-    fs.mkdirSync(this.config.schemaRoot, { recursive: true });
+    fs.mkdirSync(this.config.runtimeRoot, { recursive: true });
+    fs.mkdirSync(this.config.lockRoot, { recursive: true });
     this.db = new OrchestratorDb(this.config.dbPath);
     this.canon = new CanonService(repoRoot, this.config.canonIndexPath);
   }
 
   async initialize(): Promise<void> {
-    const index = this.canon.sync();
+    const index = this.syncCanon();
     this.db.upsertCanonVersions(Object.values(index.docs));
     await this.recover();
   }
@@ -74,34 +102,82 @@ export class Orchestrator {
 
   async shutdown(): Promise<void> {
     this.stopScheduler();
+    for (const running of this.running.values()) {
+      running.child.kill("SIGTERM");
+    }
+    this.running.clear();
     this.db.close();
   }
 
   async recover(): Promise<void> {
-    const active = this.db.listTasksByStates(["running", "waiting", "queued"]);
-    for (const task of active) {
-      if (task.state === "running") {
-        task.state = "stale";
-        task.terminalReason = "Daemon restarted while task was running";
+    this.recoverRepoLocks();
+    for (const task of this.db.listTasksByStates([...ACTIVE_TASK_STATES])) {
+      if (task.state !== "running") {
+        continue;
+      }
+      const status = this.readSessionStatus(task.id);
+      if (status && this.isProcessAlive(status.hostPid)) {
+        task.workerPid = status.hostPid;
+        task.lastSeenPid = status.hostPid;
+        task.sessionId = status.sessionId ?? task.sessionId;
+        task.sessionState = status.state;
+        task.recoveryStatus = "reattached";
         task.updatedAt = nowIso();
         this.db.updateTask(task);
-        this.recordTaskEvent(task.id, "recovered_stale", { reason: task.terminalReason });
+        this.recordTaskEvent(task.id, "session_reconnected", { hostPid: status.hostPid, sessionId: status.sessionId });
+        continue;
       }
+
+      if (task.type === "implement" || task.type === "review") {
+        if (task.sessionId) {
+          task.state = "queued";
+          task.sessionMode = "resume";
+          task.sessionState = "idle";
+          task.recoveryStatus = "resumed";
+          task.updatedAt = nowIso();
+          this.db.updateTask(task);
+          this.recordTaskEvent(task.id, "session_resumed", { scheduled: true, sessionId: task.sessionId });
+          continue;
+        }
+        if (task.worktreePath && fs.existsSync(task.worktreePath)) {
+          task.state = "queued";
+          task.sessionMode = "bootstrap";
+          task.sessionState = "idle";
+          task.recoveryStatus = "bootstrapped";
+          task.resumeParentSessionId = task.sessionId;
+          task.updatedAt = nowIso();
+          this.db.updateTask(task);
+          this.recordTaskEvent(task.id, "session_forked", { scheduled: true, fromSessionId: task.resumeParentSessionId });
+          continue;
+        }
+      }
+
+      task.state = "stale";
+      task.sessionState = "failed";
+      task.recoveryStatus = "stale";
+      task.terminalReason = "Task could not be recovered after daemon restart";
+      task.updatedAt = nowIso();
+      this.db.updateTask(task);
+      this.recordTaskEvent(task.id, "recovered_stale", { reason: task.terminalReason });
     }
   }
 
   async createTask(input: CreateTaskInput): Promise<TaskRecord> {
-    await ensureGitRepo(input.repoPath);
+    const normalizedRepoPath = this.normalizeRepoPath(input.repoPath);
     const canonIndex = this.syncCanon();
+    const proposal = input.proposalId ? this.requireProposal(input.proposalId) : null;
+    const repoPath = input.type === "review" && proposal ? proposal.repoPath : normalizedRepoPath;
+    this.ensureRepoAllowed(repoPath);
+    await ensureGitRepo(repoPath);
     const id = createId("task");
-    const baseCommit = await getHeadCommit(input.repoPath);
+    const baseCommit = await getHeadCommit(repoPath);
     const task: TaskRecord = {
       id,
       type: input.type,
       state: "queued",
       goal: input.goal,
       instructions: input.instructions ?? "",
-      repoPath: input.repoPath,
+      repoPath,
       baseCommit,
       taskRef: null,
       headCommit: null,
@@ -112,6 +188,13 @@ export class Orchestrator {
       proposalId: input.proposalId ?? null,
       workerPid: null,
       worktreePath: null,
+      sessionId: null,
+      sessionMode: "start",
+      sessionState: "idle",
+      resumeParentSessionId: null,
+      lastCheckpointAt: null,
+      lastSeenPid: null,
+      recoveryStatus: "none",
       refreshCount: 0,
       canonVersionsSeen: this.versionMap(canonIndex),
       objectionState: "none",
@@ -175,23 +258,59 @@ export class Orchestrator {
     return this.db.listLeases();
   }
 
+  listRepoLocks(): RepoLockRecord[] {
+    return this.db.listRepoLocks();
+  }
+
+  getSessionState(taskId: string): Record<string, unknown> {
+    const task = this.requireTask(taskId);
+    return {
+      taskId,
+      sessionId: task.sessionId,
+      sessionMode: task.sessionMode,
+      sessionState: task.sessionState,
+      resumeParentSessionId: task.resumeParentSessionId,
+      lastCheckpointAt: task.lastCheckpointAt,
+      lastSeenPid: task.lastSeenPid,
+      recoveryStatus: task.recoveryStatus,
+      runtimeStatus: this.readSessionStatus(taskId)
+    };
+  }
+
+  getRecoveryStatus(): Record<string, unknown> {
+    const tasks = this.db.listTasks().filter((task) => task.recoveryStatus !== "none");
+    return {
+      activeRecoveries: tasks.map((task) => ({
+        id: task.id,
+        state: task.state,
+        recoveryStatus: task.recoveryStatus,
+        sessionMode: task.sessionMode,
+        sessionId: task.sessionId
+      }))
+    };
+  }
+
   async cancelTask(taskId: string): Promise<TaskRecord> {
     const task = this.requireTask(taskId);
+    if (["succeeded", "failed", "cancelled", "stale"].includes(task.state)) {
+      return task;
+    }
     task.state = "cancelled";
+    task.sessionState = "failed";
     task.updatedAt = nowIso();
     task.terminalReason = "Cancelled by manager";
     this.db.updateTask(task);
     this.recordTaskEvent(task.id, "cancelled", {});
-    const running = this.running.get(task.id);
-    if (running) {
-      running.child.kill("SIGTERM");
-      this.running.delete(task.id);
-    }
+    this.stopRunningProcess(task.id);
+    this.releaseTaskLeases(task);
     return task;
   }
 
   async approveProposal(proposalId: string, priorityOverride = false): Promise<ProposalRecord> {
     const proposal = this.requireProposal(proposalId);
+    if (proposal.approvalStatus !== "pending") {
+      throw new Error(`Proposal ${proposalId} is not pending approval`);
+    }
     proposal.approvalStatus = "approved";
     proposal.priorityOverride = priorityOverride;
     proposal.state = "approved";
@@ -203,6 +322,9 @@ export class Orchestrator {
 
   async resolveObjection(objectionId: string, input: ResolveObjectionInput): Promise<ObjectionRecord> {
     const objection = this.requireObjection(objectionId);
+    if (objection.status !== "open") {
+      throw new Error(`Objection ${objectionId} is already closed`);
+    }
     objection.status = "resolved";
     objection.managerDisposition = input.managerDisposition;
     objection.dispositionAt = nowIso();
@@ -212,10 +334,12 @@ export class Orchestrator {
     if (input.reopenTask) {
       const task = this.requireTask(objection.taskId);
       task.state = "queued";
+      task.sessionMode = task.sessionId ? "resume" : "bootstrap";
+      task.sessionState = "idle";
       task.objectionState = "none";
       task.updatedAt = nowIso();
       this.db.updateTask(task);
-      this.recordTaskEvent(task.id, "requeued_after_objection", { objectionId });
+      this.recordTaskEvent(task.id, "requeued_after_objection", { objectionId, sessionMode: task.sessionMode });
     }
 
     return objection;
@@ -223,11 +347,46 @@ export class Orchestrator {
 
   async forceMergeNow(batchId: string): Promise<MergeBatchRecord> {
     const batch = this.requireMergeBatch(batchId);
+    if (!["waiting", "ready"].includes(batch.state)) {
+      throw new Error(`Merge batch ${batchId} cannot be forced from state ${batch.state}`);
+    }
     batch.waitUntil = nowIso();
     batch.updatedAt = nowIso();
     batch.triggerReason = "manager_force";
     this.db.updateMergeBatch(batch);
     return batch;
+  }
+
+  async resumeTask(taskId: string): Promise<TaskRecord> {
+    const task = this.requireTask(taskId);
+    if (!task.sessionId) {
+      throw new Error(`Task ${taskId} has no session to resume`);
+    }
+    if (!["waiting", "stale", "failed"].includes(task.state)) {
+      throw new Error(`Task ${taskId} cannot be resumed from state ${task.state}`);
+    }
+    task.state = "queued";
+    task.sessionMode = "resume";
+    task.sessionState = "idle";
+    task.recoveryStatus = "resumed";
+    task.updatedAt = nowIso();
+    this.db.updateTask(task);
+    return task;
+  }
+
+  async forkTask(taskId: string): Promise<TaskRecord> {
+    const task = this.requireTask(taskId);
+    if (!["waiting", "stale", "failed"].includes(task.state)) {
+      throw new Error(`Task ${taskId} cannot be bootstrapped from state ${task.state}`);
+    }
+    task.state = "queued";
+    task.sessionMode = "bootstrap";
+    task.sessionState = "idle";
+    task.resumeParentSessionId = task.sessionId;
+    task.recoveryStatus = "bootstrapped";
+    task.updatedAt = nowIso();
+    this.db.updateTask(task);
+    return task;
   }
 
   async cleanupWorktrees(): Promise<void> {
@@ -248,6 +407,8 @@ export class Orchestrator {
   async tick(): Promise<void> {
     const canonIndex = this.syncCanon();
     this.db.upsertCanonVersions(Object.values(canonIndex.docs));
+    await this.pollActiveTasks();
+    this.flagOverdueObjections();
     await this.maybeQueueReadyMergeTasks();
     const decision = chooseNextTask(this.db.listTasks(), this.config.normalCapacity, this.config.urgentCapacity);
     if (decision.task) {
@@ -255,139 +416,151 @@ export class Orchestrator {
     }
   }
 
+  private async pollActiveTasks(): Promise<void> {
+    for (const task of this.db.listTasksByStates(["running", "waiting"])) {
+      this.processRuntimeEvents(task);
+      const latest = this.requireTask(task.id);
+      if (latest.state !== "running") {
+        continue;
+      }
+      const status = this.readSessionStatus(task.id);
+      if (!status) {
+        continue;
+      }
+      latest.sessionId = status.sessionId ?? latest.sessionId;
+      latest.sessionState = status.state;
+      latest.lastSeenPid = status.hostPid;
+      latest.workerPid = status.hostPid;
+      latest.updatedAt = nowIso();
+      this.db.updateTask(latest);
+
+      if (status.state === "completed" || status.state === "failed") {
+        await this.finishTask(latest, status);
+      }
+    }
+  }
+
   private async dispatchTask(task: TaskRecord): Promise<void> {
-    if (this.running.has(task.id)) {
+    if (this.running.has(task.id) || task.state !== "queued") {
       return;
+    }
+    if (task.type === "review" && task.proposalId) {
+      const proposal = this.requireProposal(task.proposalId);
+      task.repoPath = proposal.repoPath;
     }
 
     task.state = "running";
+    task.sessionState = "starting";
     task.updatedAt = nowIso();
     this.db.updateTask(task);
-    this.recordTaskEvent(task.id, "started", { urgent: task.urgent });
+    this.recordTaskEvent(task.id, "started", { urgent: task.urgent, sessionMode: task.sessionMode });
 
-    if (task.type === "merge") {
-      this.db.upsertLease({
-        scopeKey: `merge:${task.id}`,
-        mode: "exclusive",
-        holderId: task.id,
-        expiresAt: new Date(Date.now() + this.config.mergeWaitMs).toISOString()
-      });
-    } else if (task.fileScope.length > 0) {
-      for (const scope of task.fileScope) {
-        this.db.upsertLease({
-          scopeKey: `scope:${scope}`,
-          mode: "exclusive",
-          holderId: task.id,
-          expiresAt: new Date(Date.now() + this.config.mergeWaitMs).toISOString()
-        });
-      }
-    }
-
+    await this.acquireTaskLeases(task);
     const worktreePath = await this.prepareWorktree(task);
     task.worktreePath = worktreePath;
-    task.workerPid = null;
     this.db.updateTask(task);
 
-    const schemaPath = ensureWorkerSchema(this.config.schemaRoot, task.type);
-    const outputPath = path.join(this.config.logsRoot, `${task.id}.output.json`);
-    const logPath = path.join(this.config.logsRoot, `${task.id}.log`);
-    const prompt = this.buildPrompt(task);
+    const runtime = this.runtimePaths(task.id);
+    const prompt = this.buildPrompt(task, runtime.eventPath);
+    fs.mkdirSync(path.dirname(runtime.promptPath), { recursive: true });
+    fs.writeFileSync(runtime.promptPath, prompt);
+    if (task.sessionMode !== "resume") {
+      fs.writeFileSync(runtime.eventPath, "");
+      task.contextData = { ...task.contextData, sessionEventCursor: 0 };
+    }
 
     const child = spawn(
-      "codex",
+      process.execPath,
       [
-        "exec",
-        "-",
-        "--cd",
+        ...this.sessionHostLaunchArgs(),
+        "--mode",
+        task.sessionMode,
+        "--task-id",
+        task.id,
+        "--worktree-path",
         worktreePath,
-        "-s",
-        "workspace-write",
-        "-a",
-        "never",
-        "--output-schema",
-        schemaPath,
-        "-o",
-        outputPath
+        "--prompt-path",
+        runtime.promptPath,
+        "--status-path",
+        runtime.statusPath,
+        "--event-path",
+        runtime.eventPath,
+        "--log-path",
+        runtime.logPath,
+        "--last-message-path",
+        runtime.lastMessagePath,
+        "--worker-command",
+        this.config.workerCommand,
+        "--worker-args-json",
+        JSON.stringify(this.config.workerArgs),
+        "--session-id",
+        task.sessionId ?? ""
       ],
-      { cwd: worktreePath, stdio: ["pipe", "pipe", "pipe"] }
+      { cwd: worktreePath, stdio: ["ignore", "ignore", "pipe"] }
     );
 
+    child.stderr.on("data", (chunk) => {
+      fs.appendFileSync(runtime.logPath, String(chunk));
+    });
+    child.on("close", () => {
+      this.running.delete(task.id);
+    });
+
     task.workerPid = child.pid ?? null;
+    task.lastSeenPid = child.pid ?? null;
     task.updatedAt = nowIso();
     this.db.updateTask(task);
-    fs.writeFileSync(logPath, "");
-    child.stdin.write(prompt);
-    child.stdin.end();
-    child.stdout.on("data", (chunk) => {
-      fs.appendFileSync(logPath, String(chunk));
-    });
-    child.stderr.on("data", (chunk) => {
-      fs.appendFileSync(logPath, String(chunk));
-    });
-    this.running.set(task.id, { child, logPath });
-
-    child.on("close", (code) => {
-      void this.finishTask(task.id, code ?? 0, outputPath, logPath);
-    });
+    this.running.set(task.id, { child });
   }
 
-  private async finishTask(taskId: string, exitCode: number, outputPath: string, logPath: string): Promise<void> {
-    this.running.delete(taskId);
-    const task = this.requireTask(taskId);
-    const finishedAt = nowIso();
-    const output = fs.existsSync(outputPath) ? (JSON.parse(fs.readFileSync(outputPath, "utf8")) as WorkerResult) : null;
-    task.output = output;
+  private async finishTask(task: TaskRecord, status: SessionHostStatus): Promise<void> {
+    const current = this.requireTask(task.id);
+    if (current.state !== "running") {
+      return;
+    }
+    current.output = this.readWorkerResult(current, status.lastMessagePath);
+    current.sessionId = status.sessionId ?? current.sessionId;
+    current.sessionState = status.state;
 
-    if (output?.refreshes?.length) {
-      task.refreshCount += output.refreshes.length;
-      for (const refresh of output.refreshes) {
-        this.recordTaskEvent(task.id, "self_refresh", refresh as unknown as Record<string, unknown>);
+    if (current.output?.refreshes?.length) {
+      current.refreshCount += current.output.refreshes.length;
+      for (const refresh of current.output.refreshes) {
+        this.recordTaskEvent(current.id, "self_refresh", refresh as unknown as Record<string, unknown>);
       }
     }
 
-    if (output?.formal_objection) {
-      const objection = this.createObjectionFromTask(task, output.formal_objection);
-      task.state = "waiting";
-      task.objectionState = "formal_objection";
-      task.terminalReason = "Paused for formal objection";
-      task.updatedAt = finishedAt;
-      this.db.updateTask(task);
-      this.db.insertObjection(objection);
-      this.recordTaskEvent(task.id, "formal_objection", { objectionId: objection.id });
+    if (current.output?.concerns?.length) {
+      this.recordTaskEvent(current.id, "concerns", { concerns: current.output.concerns });
+    }
+    if (current.output?.doc_change_suggestions?.length) {
+      this.recordTaskEvent(current.id, "doc_change_suggestions", { suggestions: current.output.doc_change_suggestions });
+    }
+
+    if (current.output?.formal_objection && current.objectionState !== "formal_objection") {
+      this.raiseFormalObjection(current, current.output.formal_objection, "worker_final_output");
       return;
     }
 
-    if (output?.concerns?.length) {
-      this.recordTaskEvent(task.id, "concerns", { concerns: output.concerns });
-    }
-    if (output?.doc_change_suggestions?.length) {
-      this.recordTaskEvent(task.id, "doc_change_suggestions", { suggestions: output.doc_change_suggestions });
-    }
-
     try {
-      if (exitCode !== 0) {
-        throw new Error(`codex exited with code ${exitCode}`);
+      if (status.exitCode !== 0) {
+        throw new Error(status.error ?? `worker exited with ${status.exitCode}`);
       }
-      await this.finalizeTaskArtifacts(task);
-      task.state = "succeeded";
-      task.updatedAt = finishedAt;
-      task.terminalReason = null;
-      this.db.updateTask(task);
-      this.recordTaskEvent(task.id, "completed", { logPath });
+      await this.finalizeTaskArtifacts(current);
+      current.state = "succeeded";
+      current.sessionState = "completed";
+      current.updatedAt = nowIso();
+      current.terminalReason = null;
+      this.db.updateTask(current);
+      this.recordTaskEvent(current.id, "completed", { logPath: status.logPath, sessionId: current.sessionId });
     } catch (error) {
-      task.state = "failed";
-      task.updatedAt = finishedAt;
-      task.terminalReason = String(error);
-      this.db.updateTask(task);
-      this.recordTaskEvent(task.id, "failed", { error: String(error), logPath });
+      current.state = "failed";
+      current.sessionState = "failed";
+      current.updatedAt = nowIso();
+      current.terminalReason = String(error);
+      this.db.updateTask(current);
+      this.recordTaskEvent(current.id, "failed", { error: String(error), logPath: status.logPath });
     } finally {
-      if (task.type === "merge") {
-        this.db.releaseLease(`merge:${task.id}`);
-      } else {
-        for (const scope of task.fileScope) {
-          this.db.releaseLease(`scope:${scope}`);
-        }
-      }
+      this.releaseTaskLeases(current);
     }
   }
 
@@ -406,6 +579,7 @@ export class Orchestrator {
       const proposal: ProposalRecord = {
         id: createId("proposal"),
         sourceTaskId: task.id,
+        repoPath: task.repoPath,
         taskRef: task.taskRef,
         headCommit: task.headCommit,
         baseCommit: task.baseCommit,
@@ -450,32 +624,55 @@ export class Orchestrator {
       return;
     }
 
-    if (task.type === "merge") {
-      const batchId = String(task.contextData.batchId ?? "");
-      const batch = this.requireMergeBatch(batchId);
-      task.taskRef = await getCurrentBranch(task.worktreePath);
-      task.headCommit = await getHeadCommit(task.worktreePath);
+    const batchId = String(task.contextData.batchId ?? "");
+    const batch = this.requireMergeBatch(batchId);
+    task.taskRef = await getCurrentBranch(task.worktreePath);
+    task.headCommit = await getHeadCommit(task.worktreePath);
+    await this.applyVerifiedMerge(task, batch);
+  }
+
+  private async applyVerifiedMerge(task: TaskRecord, batch: MergeBatchRecord): Promise<void> {
+    if (!task.headCommit) {
+      throw new Error("Merge task missing verified head commit");
+    }
+    const repoLock = this.acquireRepoLock(task);
+    this.recordTaskEvent(task.id, "apply_started", { repoPath: task.repoPath, lockFilePath: repoLock.lockFilePath });
+    try {
+      await ensureCleanWorktree(task.repoPath);
       const mainBranch = await getCurrentBranch(task.repoPath);
       const currentMainHead = await getHeadCommit(task.repoPath, mainBranch);
       if (currentMainHead !== batch.targetHead) {
         batch.state = "conflicted";
         batch.updatedAt = nowIso();
-        batch.verificationResult = { reason: "main moved during merge execution", expected: batch.targetHead, actual: currentMainHead };
+        batch.verificationResult = { reason: "main moved before apply", expected: batch.targetHead, actual: currentMainHead };
         this.db.updateMergeBatch(batch);
-        throw new Error("Main moved during merge execution");
+        this.markBatchProposals(batch, "conflicted");
+        throw new Error("Main moved before apply");
       }
-      await fastForwardBranch(task.repoPath, mainBranch, batch.targetHead, task.headCommit);
+      const candidateContainsBase = await isAncestor(task.repoPath, batch.targetHead, task.headCommit);
+      if (!candidateContainsBase) {
+        throw new Error("Verified merge head is not a descendant of target main head");
+      }
+      await fastForwardCurrentBranch(task.repoPath, task.headCommit);
+      await this.runVerificationCommands(task.repoPath, task.requiredVerification);
       batch.state = "applied";
       batch.appliedCommit = task.headCommit;
       batch.updatedAt = nowIso();
-      batch.verificationResult = { summary: task.output?.summary ?? "merge applied" };
+      batch.verificationResult = { summary: task.output?.summary ?? "merge applied", verificationCommands: task.requiredVerification };
       this.db.updateMergeBatch(batch);
-      for (const proposalId of batch.proposalIds) {
-        const proposal = this.requireProposal(proposalId);
-        proposal.state = "applied";
-        proposal.updatedAt = nowIso();
-        this.db.updateProposal(proposal);
+      this.markBatchProposals(batch, "applied");
+      this.recordTaskEvent(task.id, "apply_finished", { appliedCommit: task.headCommit });
+    } catch (error) {
+      if (batch.state !== "applied") {
+        batch.state = "conflicted";
+        batch.updatedAt = nowIso();
+        batch.verificationResult = { error: String(error) };
+        this.db.updateMergeBatch(batch);
+        this.markBatchProposals(batch, "conflicted");
       }
+      throw error;
+    } finally {
+      this.releaseRepoLock(task.repoPath);
     }
   }
 
@@ -500,13 +697,16 @@ export class Orchestrator {
       return worktreePath;
     }
 
+    const batchId = String(task.contextData.batchId ?? "");
+    const batch = this.requireMergeBatch(batchId);
     const mainBranch = await getCurrentBranch(task.repoPath);
     const branchName = `merge/${task.id}`;
     await createWorktree({ repoPath: task.repoPath, worktreePath, branchName, startPoint: mainBranch });
+    await mergeRefs(worktreePath, batch.proposalRefs);
     return worktreePath;
   }
 
-  private buildPrompt(task: TaskRecord): string {
+  private buildPrompt(task: TaskRecord, eventPath: string): string {
     const bundle = this.canon.buildPromptBundle();
     const proposal = task.proposalId ? this.db.getProposal(task.proposalId) : null;
     const batch = task.type === "merge" ? this.db.getMergeBatch(String(task.contextData.batchId ?? "")) : null;
@@ -516,7 +716,7 @@ export class Orchestrator {
       "Required stance:",
       "- If the current task looks bloated, daft, internally inconsistent, or architecturally wrong, say so clearly.",
       "- Prefer proposing a better path over silently complying.",
-      "- If the direction is seriously wrong, return a formal objection instead of pushing ahead.",
+      "- If the direction is seriously wrong, raise a formal objection immediately.",
       "",
       `Task ID: ${task.id}`,
       `Task type: ${task.type}`,
@@ -527,6 +727,7 @@ export class Orchestrator {
       `Base commit: ${task.baseCommit}`,
       `File scope: ${task.fileScope.join(", ") || "(unspecified)"}`,
       `Required verification commands: ${task.requiredVerification.join(" | ") || "(none)"}`,
+      `Live event file: ${eventPath}`,
       "",
       "Canonical doc versions:",
       ...Object.entries(bundle.versions).map(([name, version]) => `- ${name}: ${version}`),
@@ -539,6 +740,7 @@ export class Orchestrator {
       lines.push(
         "Proposal context:",
         `- Proposal ID: ${proposal.id}`,
+        `- Proposal repo: ${proposal.repoPath}`,
         `- Proposal ref: ${proposal.taskRef}`,
         `- Proposal head: ${proposal.headCommit}`,
         `- Changed files: ${proposal.changedFiles.join(", ") || "(none)"}`,
@@ -550,24 +752,36 @@ export class Orchestrator {
       lines.push(
         "Merge batch context:",
         `- Batch ID: ${batch.id}`,
-        `- Proposal refs: ${batch.proposalRefs.join(", ")}`,
+        `- Proposal refs already merged into this worktree: ${batch.proposalRefs.join(", ")}`,
         `- Target head: ${batch.targetHead}`,
         `- Trigger reason: ${batch.triggerReason}`,
-        "",
-        "If this is a merge task, integrate the listed proposal refs into the current worktree, run the required verification, and leave the worktree on the verified branch head."
+        ""
+      );
+    }
+
+    if (task.sessionMode !== "start") {
+      lines.push(
+        "Session continuity:",
+        `- Current run mode: ${task.sessionMode}`,
+        `- Prior session id: ${task.sessionId ?? "(none)"}`,
+        `- Prior checkpoint: ${task.lastCheckpointAt ?? "(none)"}`,
+        ""
       );
     }
 
     lines.push(
+      "Live event protocol:",
+      "- Append one JSON object per line to the live event file using shell commands when important state changes happen.",
+      '- Event shape: {"type":"checkpoint|canon_refresh|concern|formal_objection|progress|session_state","timestamp":"ISO-8601","payload":{...}}',
+      "- Required checkpoints: task start, before major architectural changes, before self-refresh, before final completion, and before merge execution.",
+      "- If you raise a formal objection, emit the live event first, then stop progressing the task and return the same objection in the final JSON.",
       "",
-      "Checkpoint rule:",
-      "- Re-check CANON_INDEX.json at task start, before architectural changes, before self-refresh, before completion, and before merge execution.",
-      "- If canon changed in a relevant way, account for it and report the refresh in the structured output.",
-      "",
-      "Output requirements:",
-      "- Return valid JSON matching the provided schema.",
-      "- Include doc_change_suggestions and concerns even if empty.",
-      "- Include formal_objection = null unless you are formally objecting."
+      "Final response rules:",
+      "- Your final message must be a single JSON object and nothing else.",
+      "- Include summary, doc_change_suggestions, concerns, formal_objection, and refreshes.",
+      "- For implement tasks also include acceptance_result, tests_run, known_risks, and followups.",
+      "- For review tasks also include verdict, confidence, tests_run, assertions_checked, blocking_issues, and recommended_followup.",
+      "- For merge tasks also include batch_summary, proposals_included, wait_reason, verification_commands, verification_result, apply_result, conflict_reason, and recommended_followup."
     );
 
     return lines.join("\n");
@@ -587,46 +801,22 @@ export class Orchestrator {
     return versions;
   }
 
-  private createObjectionFromTask(task: TaskRecord, payload: NonNullable<WorkerResult["formal_objection"]>): ObjectionRecord {
-    return {
-      id: createId("objection"),
-      taskId: task.id,
-      agentRole: task.type,
-      level: "formal_objection",
-      summary: payload.summary,
-      rationale: payload.rationale,
-      whyCurrentDirectionIsWrong: payload.why_current_direction_is_wrong,
-      proposedAlternative: payload.proposed_alternative,
-      affectedScope: payload.affected_scope,
-      relatedRefs: payload.related_refs,
-      timestamp: nowIso(),
-      status: "open",
-      managerDisposition: null,
-      dispositionAt: null
-    };
-  }
-
   private refreshMergeBatchesForProposal(proposal: ProposalRecord): void {
-    const existing = this.db.listMergeBatches().find((batch) => batch.proposalIds.includes(proposal.id) && ["waiting", "ready", "verifying", "applying"].includes(batch.state));
+    const existing = this.db
+      .listMergeBatches()
+      .find((batch) => batch.proposalIds.includes(proposal.id) && ["waiting", "ready", "verifying", "applying"].includes(batch.state));
     if (existing) {
       return;
     }
-    const sourceTask = this.requireTask(proposal.sourceTaskId);
-    const approved = this.db.listApprovedProposals().filter((candidate) => {
-      if (candidate.id === proposal.id) {
-        return false;
-      }
-      const candidateTask = this.requireTask(candidate.sourceTaskId);
-      return candidateTask.repoPath === sourceTask.repoPath;
-    });
-    const overlapping = approved.filter((candidate) => overlapScore(candidate.changedFiles, proposal.changedFiles) > 0);
+    const approved = this.db.listApprovedProposals().filter((candidate) => candidate.repoPath === proposal.repoPath);
+    const overlapping = approved.filter((candidate) => candidate.id !== proposal.id && overlapScore(candidate.changedFiles, proposal.changedFiles) > 0);
     const grouped = [proposal, ...overlapping];
     const proposalIds = unique(grouped.map((item) => item.id));
     const proposalRefs = unique(grouped.map((item) => item.headCommit));
     const now = Date.now();
     const batch: MergeBatchRecord = {
       id: createId("batch"),
-      repoPath: sourceTask.repoPath,
+      repoPath: proposal.repoPath,
       proposalIds,
       proposalRefs,
       targetHead: proposal.baseCommit,
@@ -663,14 +853,10 @@ export class Orchestrator {
         continue;
       }
 
-      const runningImplementOverlap = this.db
-        .listTasks()
-        .filter((task) => task.type === "implement" && task.state === "running")
-        .some((task) => overlapScore(task.fileScope, batch.overlapKey.split("|").filter(Boolean)) > 0);
       const readyByCount = batch.proposalIds.length >= this.config.mergeBatchCount;
       const readyByTime = Date.now() >= Date.parse(batch.waitUntil);
-      const shouldQueue = readyByCount || readyByTime || !runningImplementOverlap;
-      if (!shouldQueue) {
+      const readyByOverride = batch.triggerReason === "priority_override" || batch.triggerReason === "manager_force";
+      if (!readyByCount && !readyByTime && !readyByOverride) {
         continue;
       }
 
@@ -683,7 +869,7 @@ export class Orchestrator {
         type: "merge",
         repoPath: batch.repoPath,
         goal: `Merge batch ${batch.id}`,
-        instructions: `Integrate proposal refs ${batch.proposalRefs.join(", ")} into current main, verify, and prepare fast-forward head.`,
+        instructions: `Verify the already-integrated proposal refs ${batch.proposalRefs.join(", ")} and leave the worktree on the verified head.`,
         fileScope: batch.overlapKey.split("|").filter(Boolean),
         priority: 0,
         urgent: batch.triggerReason === "priority_override",
@@ -693,6 +879,349 @@ export class Orchestrator {
       batch.state = "verifying";
       batch.updatedAt = nowIso();
       this.db.updateMergeBatch(batch);
+    }
+  }
+
+  private processRuntimeEvents(task: TaskRecord): void {
+    const runtime = this.runtimePaths(task.id);
+    if (!fs.existsSync(runtime.eventPath)) {
+      return;
+    }
+    const lines = fs
+      .readFileSync(runtime.eventPath, "utf8")
+      .split("\n")
+      .map((line) => line.trim())
+      .filter(Boolean);
+    const cursor = Number(task.contextData.sessionEventCursor ?? 0);
+    const pending = lines.slice(cursor);
+    if (pending.length === 0) {
+      return;
+    }
+
+    for (const line of pending) {
+      const event = JSON.parse(line) as SessionWorkerEvent;
+      this.handleRuntimeEvent(task, event);
+    }
+    task.contextData = { ...task.contextData, sessionEventCursor: lines.length };
+    task.updatedAt = nowIso();
+    this.db.updateTask(task);
+  }
+
+  private handleRuntimeEvent(task: TaskRecord, event: SessionWorkerEvent): void {
+    const timestamp = event.timestamp ?? nowIso();
+    if (event.type === "checkpoint") {
+      task.lastCheckpointAt = timestamp;
+      if (event.payload.canon_versions && typeof event.payload.canon_versions === "object") {
+        task.canonVersionsSeen = event.payload.canon_versions as Record<string, string>;
+      }
+      this.recordTaskEvent(task.id, "checkpoint", { ...event.payload, timestamp });
+      return;
+    }
+
+    if (event.type === "canon_refresh") {
+      if (event.payload.canon_versions && typeof event.payload.canon_versions === "object") {
+        task.canonVersionsSeen = event.payload.canon_versions as Record<string, string>;
+      }
+      this.recordTaskEvent(task.id, "canon_refresh", { ...event.payload, timestamp });
+      return;
+    }
+
+    if (event.type === "concern") {
+      task.objectionState = "concern";
+      this.recordTaskEvent(task.id, "concern", { ...event.payload, timestamp });
+      return;
+    }
+
+    if (event.type === "formal_objection") {
+      this.raiseFormalObjection(task, {
+        summary: String(event.payload.summary ?? ""),
+        rationale: String(event.payload.rationale ?? ""),
+        why_current_direction_is_wrong: String(event.payload.why_current_direction_is_wrong ?? ""),
+        proposed_alternative: String(event.payload.proposed_alternative ?? ""),
+        affected_scope: Array.isArray(event.payload.affected_scope) ? (event.payload.affected_scope as string[]) : [],
+        related_refs: Array.isArray(event.payload.related_refs) ? (event.payload.related_refs as string[]) : []
+      }, "live_event");
+      return;
+    }
+
+    if (event.type === "session_state" && typeof event.payload.state === "string") {
+      task.sessionState = event.payload.state as TaskRecord["sessionState"];
+      this.recordTaskEvent(task.id, "session_state", { ...event.payload, timestamp });
+      return;
+    }
+
+    if (event.type === "progress") {
+      task.contextData = { ...task.contextData, lastProgress: event.payload };
+      this.recordTaskEvent(task.id, "progress", { ...event.payload, timestamp });
+    }
+  }
+
+  private raiseFormalObjection(
+    task: TaskRecord,
+    payload: NonNullable<WorkerResult["formal_objection"]>,
+    source: "live_event" | "worker_final_output"
+  ): void {
+    const existing = this.db.listObjections().find((objection) => objection.taskId === task.id && objection.status === "open");
+    if (existing) {
+      return;
+    }
+    const objection: ObjectionRecord = {
+      id: createId("objection"),
+      taskId: task.id,
+      agentRole: task.type,
+      level: "formal_objection",
+      summary: payload.summary,
+      rationale: payload.rationale,
+      whyCurrentDirectionIsWrong: payload.why_current_direction_is_wrong,
+      proposedAlternative: payload.proposed_alternative,
+      affectedScope: payload.affected_scope,
+      relatedRefs: payload.related_refs,
+      timestamp: nowIso(),
+      status: "open",
+      managerDisposition: null,
+      dispositionAt: null
+    };
+    this.db.insertObjection(objection);
+    task.state = "waiting";
+    task.sessionState = "paused";
+    task.objectionState = "formal_objection";
+    task.terminalReason = "Paused for formal objection";
+    task.updatedAt = nowIso();
+    this.db.updateTask(task);
+    this.recordTaskEvent(task.id, "formal_objection", { objectionId: objection.id, source });
+    this.stopRunningProcess(task.id);
+    this.releaseTaskLeases(task);
+  }
+
+  private flagOverdueObjections(): void {
+    const now = Date.now();
+    for (const objection of this.db.listObjections()) {
+      if (objection.status !== "open") {
+        continue;
+      }
+      const overdue = now - Date.parse(objection.timestamp) > this.config.objectionResponseSlaMs;
+      const task = this.requireTask(objection.taskId);
+      const currentFlag = Boolean(task.contextData.overdueObjection);
+      if (overdue === currentFlag) {
+        continue;
+      }
+      task.contextData = { ...task.contextData, overdueObjection: overdue };
+      task.updatedAt = nowIso();
+      this.db.updateTask(task);
+      this.recordTaskEvent(task.id, overdue ? "objection_overdue" : "objection_current", { objectionId: objection.id });
+    }
+  }
+
+  private readWorkerResult(task: TaskRecord, messagePath: string): WorkerResult | null {
+    if (!fs.existsSync(messagePath)) {
+      return null;
+    }
+    const raw = fs.readFileSync(messagePath, "utf8").trim();
+    if (!raw) {
+      return null;
+    }
+    const parsed = this.parseJsonObject(raw) as WorkerResult;
+    this.validateWorkerResult(task.type, parsed);
+    return parsed;
+  }
+
+  private parseJsonObject(raw: string): unknown {
+    try {
+      return JSON.parse(raw);
+    } catch {
+      const start = raw.indexOf("{");
+      const end = raw.lastIndexOf("}");
+      if (start >= 0 && end > start) {
+        return JSON.parse(raw.slice(start, end + 1));
+      }
+      throw new Error("Worker final message is not valid JSON");
+    }
+  }
+
+  private validateWorkerResult(taskType: TaskRecord["type"], value: unknown): void {
+    if (!value || typeof value !== "object") {
+      throw new Error("Worker result must be an object");
+    }
+    const record = value as Record<string, unknown>;
+    const baseKeys = ["summary", "doc_change_suggestions", "concerns", "formal_objection", "refreshes"];
+    for (const key of baseKeys) {
+      if (!(key in record)) {
+        throw new Error(`Worker result missing ${key}`);
+      }
+    }
+    if (taskType === "implement") {
+      for (const key of ["acceptance_result", "tests_run", "known_risks", "followups"]) {
+        if (!(key in record)) {
+          throw new Error(`Implement result missing ${key}`);
+        }
+      }
+    }
+    if (taskType === "review") {
+      for (const key of ["verdict", "confidence", "tests_run", "assertions_checked", "blocking_issues", "recommended_followup"]) {
+        if (!(key in record)) {
+          throw new Error(`Review result missing ${key}`);
+        }
+      }
+    }
+    if (taskType === "merge") {
+      for (const key of [
+        "batch_summary",
+        "proposals_included",
+        "wait_reason",
+        "verification_commands",
+        "verification_result",
+        "apply_result",
+        "conflict_reason",
+        "recommended_followup"
+      ]) {
+        if (!(key in record)) {
+          throw new Error(`Merge result missing ${key}`);
+        }
+      }
+    }
+  }
+
+  private normalizeRepoPath(repoPath: string): string {
+    return path.resolve(repoPath);
+  }
+
+  private ensureRepoAllowed(repoPath: string): void {
+    const normalized = this.normalizeRepoPath(repoPath);
+    const allowed = this.config.allowedRepoRoots.some((root) => normalized === root || normalized.startsWith(`${root}${path.sep}`));
+    if (!allowed) {
+      throw new Error(`Repository path is not allowed: ${normalized}`);
+    }
+  }
+
+  private runtimePaths(taskId: string): RuntimePaths {
+    const root = path.join(this.config.runtimeRoot, taskId);
+    return {
+      promptPath: path.join(root, "prompt.txt"),
+      statusPath: path.join(root, "status.json"),
+      eventPath: path.join(root, "events.jsonl"),
+      logPath: path.join(root, "worker.log"),
+      lastMessagePath: path.join(root, "last-message.json")
+    };
+  }
+
+  private readSessionStatus(taskId: string): SessionHostStatus | null {
+    const statusPath = this.runtimePaths(taskId).statusPath;
+    if (!fs.existsSync(statusPath)) {
+      return null;
+    }
+    return JSON.parse(fs.readFileSync(statusPath, "utf8")) as SessionHostStatus;
+  }
+
+  private sessionHostLaunchArgs(): string[] {
+    const currentFile = fileURLToPath(import.meta.url);
+    const directory = path.dirname(currentFile);
+    if (currentFile.endsWith(".ts")) {
+      return ["--experimental-strip-types", path.join(directory, "session-host.ts")];
+    }
+    return [path.join(directory, "session-host.js")];
+  }
+
+  private stopRunningProcess(taskId: string): void {
+    const running = this.running.get(taskId);
+    if (!running) {
+      return;
+    }
+    running.child.kill("SIGTERM");
+    this.running.delete(taskId);
+  }
+
+  private isProcessAlive(pid: number | null): boolean {
+    if (!pid) {
+      return false;
+    }
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private async acquireTaskLeases(task: TaskRecord): Promise<void> {
+    if (task.type === "merge") {
+      this.db.upsertLease({
+        scopeKey: `merge:${task.id}`,
+        mode: "exclusive",
+        holderId: task.id,
+        expiresAt: new Date(Date.now() + this.config.mergeWaitMs).toISOString()
+      });
+      return;
+    }
+    for (const scope of task.fileScope) {
+      this.db.upsertLease({
+        scopeKey: `scope:${scope}`,
+        mode: "exclusive",
+        holderId: task.id,
+        expiresAt: new Date(Date.now() + this.config.mergeWaitMs).toISOString()
+      });
+    }
+  }
+
+  private releaseTaskLeases(task: TaskRecord): void {
+    if (task.type === "merge") {
+      this.db.releaseLease(`merge:${task.id}`);
+      return;
+    }
+    for (const scope of task.fileScope) {
+      this.db.releaseLease(`scope:${scope}`);
+    }
+  }
+
+  private acquireRepoLock(task: TaskRecord): RepoLockRecord {
+    const existing = this.db.getRepoLock(task.repoPath);
+    if (existing && existing.holderTaskId !== task.id) {
+      throw new Error(`Repository is already locked by ${existing.holderTaskId}`);
+    }
+    const lockFilePath = path.join(this.config.lockRoot, `${hashText(task.repoPath)}.lock.json`);
+    const lock: RepoLockRecord = {
+      repoPath: task.repoPath,
+      holderTaskId: task.id,
+      lockFilePath,
+      acquiredAt: nowIso()
+    };
+    fs.mkdirSync(path.dirname(lockFilePath), { recursive: true });
+    fs.writeFileSync(lockFilePath, JSON.stringify({ ...lock, hostPid: process.pid }, null, 2));
+    this.db.upsertRepoLock(lock);
+    return lock;
+  }
+
+  private releaseRepoLock(repoPath: string): void {
+    const lock = this.db.getRepoLock(repoPath);
+    if (lock?.lockFilePath && fs.existsSync(lock.lockFilePath)) {
+      fs.rmSync(lock.lockFilePath, { force: true });
+    }
+    this.db.releaseRepoLock(repoPath);
+  }
+
+  private recoverRepoLocks(): void {
+    for (const lock of this.db.listRepoLocks()) {
+      const holder = this.db.getTask(lock.holderTaskId);
+      if (!holder || ["succeeded", "failed", "cancelled", "stale"].includes(holder.state)) {
+        this.releaseRepoLock(lock.repoPath);
+      }
+    }
+  }
+
+  private async runVerificationCommands(repoPath: string, commands: string[]): Promise<void> {
+    for (const command of commands) {
+      const result = await runCommand("bash", ["-lc", command], repoPath);
+      if (result.code !== 0) {
+        throw new Error(result.stderr || result.stdout || `Verification failed: ${command}`);
+      }
+    }
+  }
+
+  private markBatchProposals(batch: MergeBatchRecord, state: ProposalRecord["state"]): void {
+    for (const proposalId of batch.proposalIds) {
+      const proposal = this.requireProposal(proposalId);
+      proposal.state = state;
+      proposal.updatedAt = nowIso();
+      this.db.updateProposal(proposal);
     }
   }
 

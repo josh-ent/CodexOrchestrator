@@ -72,7 +72,8 @@ export class OrchestratorHttpServer {
         tasks: this.orchestrator.listTasks(),
         proposals: this.orchestrator.listProposals(),
         objections: this.orchestrator.listObjections(),
-        mergeBatches: this.orchestrator.listMergeBatches()
+        mergeBatches: this.orchestrator.listMergeBatches(),
+        repoLocks: this.orchestrator.listRepoLocks()
       });
       response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
       response.end(html);
@@ -108,6 +109,18 @@ export class OrchestratorHttpServer {
 
     if (method === "GET" && url.pathname.startsWith("/api/tasks/")) {
       const taskId = url.pathname.split("/")[3] ?? "";
+      if (url.pathname.endsWith("/session")) {
+        writeJson(response, 200, this.orchestrator.getSessionState(taskId));
+        return;
+      }
+      if (url.pathname.endsWith("/resume")) {
+        writeJson(response, 200, await this.orchestrator.resumeTask(taskId));
+        return;
+      }
+      if (url.pathname.endsWith("/fork")) {
+        writeJson(response, 200, await this.orchestrator.forkTask(taskId));
+        return;
+      }
       writeJson(response, 200, this.orchestrator.getTask(taskId));
       return;
     }
@@ -115,6 +128,18 @@ export class OrchestratorHttpServer {
     if (method === "POST" && url.pathname.endsWith("/cancel")) {
       const taskId = url.pathname.split("/")[3] ?? "";
       writeJson(response, 200, await this.orchestrator.cancelTask(taskId));
+      return;
+    }
+
+    if (method === "POST" && url.pathname.endsWith("/resume")) {
+      const taskId = url.pathname.split("/")[3] ?? "";
+      writeJson(response, 200, await this.orchestrator.resumeTask(taskId));
+      return;
+    }
+
+    if (method === "POST" && url.pathname.endsWith("/fork")) {
+      const taskId = url.pathname.split("/")[3] ?? "";
+      writeJson(response, 200, await this.orchestrator.forkTask(taskId));
       return;
     }
 
@@ -173,6 +198,16 @@ export class OrchestratorHttpServer {
 
     if (method === "GET" && url.pathname === "/api/leases") {
       writeJson(response, 200, this.orchestrator.listLeases());
+      return;
+    }
+
+    if (method === "GET" && url.pathname === "/api/repo-locks") {
+      writeJson(response, 200, this.orchestrator.listRepoLocks());
+      return;
+    }
+
+    if (method === "GET" && url.pathname === "/api/recovery") {
+      writeJson(response, 200, this.orchestrator.getRecoveryStatus());
       return;
     }
 

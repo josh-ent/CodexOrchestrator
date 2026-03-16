@@ -7,6 +7,7 @@ import type {
   MergeBatchRecord,
   ObjectionRecord,
   ProposalRecord,
+  RepoLockRecord,
   ReviewReportRecord,
   TaskEventRecord,
   TaskRecord
@@ -43,6 +44,13 @@ export class OrchestratorDb {
         proposal_id TEXT,
         worker_pid INTEGER,
         worktree_path TEXT,
+        session_id TEXT,
+        session_mode TEXT NOT NULL DEFAULT 'start',
+        session_state TEXT NOT NULL DEFAULT 'idle',
+        resume_parent_session_id TEXT,
+        last_checkpoint_at TEXT,
+        last_seen_pid INTEGER,
+        recovery_status TEXT NOT NULL DEFAULT 'none',
         refresh_count INTEGER NOT NULL DEFAULT 0,
         canon_versions_seen_json TEXT NOT NULL,
         objection_state TEXT NOT NULL DEFAULT 'none',
@@ -57,6 +65,7 @@ export class OrchestratorDb {
       CREATE TABLE IF NOT EXISTS proposals (
         id TEXT PRIMARY KEY,
         source_task_id TEXT NOT NULL,
+        repo_path TEXT NOT NULL DEFAULT '',
         task_ref TEXT NOT NULL,
         head_commit TEXT NOT NULL,
         base_commit TEXT NOT NULL,
@@ -137,7 +146,31 @@ export class OrchestratorDb {
         version TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS repo_locks (
+        repo_path TEXT PRIMARY KEY,
+        holder_task_id TEXT NOT NULL,
+        lock_file_path TEXT NOT NULL,
+        acquired_at TEXT NOT NULL
+      );
     `);
+
+    this.ensureColumn("tasks", "session_id", "TEXT");
+    this.ensureColumn("tasks", "session_mode", "TEXT NOT NULL DEFAULT 'start'");
+    this.ensureColumn("tasks", "session_state", "TEXT NOT NULL DEFAULT 'idle'");
+    this.ensureColumn("tasks", "resume_parent_session_id", "TEXT");
+    this.ensureColumn("tasks", "last_checkpoint_at", "TEXT");
+    this.ensureColumn("tasks", "last_seen_pid", "INTEGER");
+    this.ensureColumn("tasks", "recovery_status", "TEXT NOT NULL DEFAULT 'none'");
+    this.ensureColumn("proposals", "repo_path", "TEXT NOT NULL DEFAULT ''");
+  }
+
+  private ensureColumn(tableName: string, columnName: string, definition: string): void {
+    const columns = this.db.prepare(`PRAGMA table_info(${tableName})`).all() as Array<Record<string, unknown>>;
+    if (columns.some((column) => String(column.name) === columnName)) {
+      return;
+    }
+    this.db.exec(`ALTER TABLE ${tableName} ADD COLUMN ${columnName} ${definition}`);
   }
 
   close(): void {
@@ -174,10 +207,11 @@ export class OrchestratorDb {
         INSERT INTO tasks (
           id, type, state, goal, instructions, repo_path, base_commit, task_ref, head_commit,
           file_scope_json, priority, urgent, parent_task_id, proposal_id, worker_pid, worktree_path,
-          refresh_count, canon_versions_seen_json, objection_state, required_verification_json,
+          session_id, session_mode, session_state, resume_parent_session_id, last_checkpoint_at, last_seen_pid,
+          recovery_status, refresh_count, canon_versions_seen_json, objection_state, required_verification_json,
           context_data_json, output_json, created_at, updated_at, terminal_reason
         ) VALUES (
-          ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+          ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
         )
       `)
       .run(
@@ -197,6 +231,13 @@ export class OrchestratorDb {
         task.proposalId,
         task.workerPid,
         task.worktreePath,
+        task.sessionId,
+        task.sessionMode,
+        task.sessionState,
+        task.resumeParentSessionId,
+        task.lastCheckpointAt,
+        task.lastSeenPid,
+        task.recoveryStatus,
         task.refreshCount,
         json(task.canonVersionsSeen),
         task.objectionState,
@@ -215,8 +256,9 @@ export class OrchestratorDb {
         UPDATE tasks SET
           type = ?, state = ?, goal = ?, instructions = ?, repo_path = ?, base_commit = ?, task_ref = ?, head_commit = ?,
           file_scope_json = ?, priority = ?, urgent = ?, parent_task_id = ?, proposal_id = ?, worker_pid = ?, worktree_path = ?,
-          refresh_count = ?, canon_versions_seen_json = ?, objection_state = ?, required_verification_json = ?, context_data_json = ?,
-          output_json = ?, updated_at = ?, terminal_reason = ?
+          session_id = ?, session_mode = ?, session_state = ?, resume_parent_session_id = ?, last_checkpoint_at = ?, last_seen_pid = ?,
+          recovery_status = ?, refresh_count = ?, canon_versions_seen_json = ?, objection_state = ?, required_verification_json = ?,
+          context_data_json = ?, output_json = ?, updated_at = ?, terminal_reason = ?
         WHERE id = ?
       `)
       .run(
@@ -235,6 +277,13 @@ export class OrchestratorDb {
         task.proposalId,
         task.workerPid,
         task.worktreePath,
+        task.sessionId,
+        task.sessionMode,
+        task.sessionState,
+        task.resumeParentSessionId,
+        task.lastCheckpointAt,
+        task.lastSeenPid,
+        task.recoveryStatus,
         task.refreshCount,
         json(task.canonVersionsSeen),
         task.objectionState,
@@ -272,13 +321,14 @@ export class OrchestratorDb {
     this.db
       .prepare(`
         INSERT INTO proposals (
-          id, source_task_id, task_ref, head_commit, base_commit, changed_files_json, summary, state,
+          id, source_task_id, repo_path, task_ref, head_commit, base_commit, changed_files_json, summary, state,
           approval_status, priority_override, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `)
       .run(
         proposal.id,
         proposal.sourceTaskId,
+        proposal.repoPath,
         proposal.taskRef,
         proposal.headCommit,
         proposal.baseCommit,
@@ -296,12 +346,13 @@ export class OrchestratorDb {
     this.db
       .prepare(`
         UPDATE proposals SET
-          source_task_id = ?, task_ref = ?, head_commit = ?, base_commit = ?, changed_files_json = ?,
+          source_task_id = ?, repo_path = ?, task_ref = ?, head_commit = ?, base_commit = ?, changed_files_json = ?,
           summary = ?, state = ?, approval_status = ?, priority_override = ?, updated_at = ?
         WHERE id = ?
       `)
       .run(
         proposal.sourceTaskId,
+        proposal.repoPath,
         proposal.taskRef,
         proposal.headCommit,
         proposal.baseCommit,
@@ -530,6 +581,45 @@ export class OrchestratorDb {
     }));
   }
 
+  upsertRepoLock(lock: RepoLockRecord): void {
+    this.db
+      .prepare(`
+        INSERT INTO repo_locks (repo_path, holder_task_id, lock_file_path, acquired_at)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(repo_path) DO UPDATE SET
+          holder_task_id = excluded.holder_task_id,
+          lock_file_path = excluded.lock_file_path,
+          acquired_at = excluded.acquired_at
+      `)
+      .run(lock.repoPath, lock.holderTaskId, lock.lockFilePath, lock.acquiredAt);
+  }
+
+  getRepoLock(repoPath: string): RepoLockRecord | null {
+    const row = this.db.prepare("SELECT * FROM repo_locks WHERE repo_path = ?").get(repoPath) as Record<string, unknown> | undefined;
+    return row
+      ? {
+          repoPath: String(row.repo_path),
+          holderTaskId: String(row.holder_task_id),
+          lockFilePath: String(row.lock_file_path),
+          acquiredAt: String(row.acquired_at)
+        }
+      : null;
+  }
+
+  listRepoLocks(): RepoLockRecord[] {
+    const rows = this.db.prepare("SELECT * FROM repo_locks ORDER BY repo_path ASC").all() as Array<Record<string, unknown>>;
+    return rows.map((row) => ({
+      repoPath: String(row.repo_path),
+      holderTaskId: String(row.holder_task_id),
+      lockFilePath: String(row.lock_file_path),
+      acquiredAt: String(row.acquired_at)
+    }));
+  }
+
+  releaseRepoLock(repoPath: string): void {
+    this.db.prepare("DELETE FROM repo_locks WHERE repo_path = ?").run(repoPath);
+  }
+
   private mapTask(row: Record<string, unknown>): TaskRecord {
     return {
       id: String(row.id),
@@ -548,6 +638,13 @@ export class OrchestratorDb {
       proposalId: row.proposal_id ? String(row.proposal_id) : null,
       workerPid: row.worker_pid ? Number(row.worker_pid) : null,
       worktreePath: row.worktree_path ? String(row.worktree_path) : null,
+      sessionId: row.session_id ? String(row.session_id) : null,
+      sessionMode: row.session_mode as TaskRecord["sessionMode"],
+      sessionState: row.session_state as TaskRecord["sessionState"],
+      resumeParentSessionId: row.resume_parent_session_id ? String(row.resume_parent_session_id) : null,
+      lastCheckpointAt: row.last_checkpoint_at ? String(row.last_checkpoint_at) : null,
+      lastSeenPid: row.last_seen_pid ? Number(row.last_seen_pid) : null,
+      recoveryStatus: row.recovery_status as TaskRecord["recoveryStatus"],
       refreshCount: Number(row.refresh_count),
       canonVersionsSeen: parseJson(String(row.canon_versions_seen_json), {}),
       objectionState: row.objection_state as TaskRecord["objectionState"],
@@ -564,6 +661,7 @@ export class OrchestratorDb {
     return {
       id: String(row.id),
       sourceTaskId: String(row.source_task_id),
+      repoPath: String(row.repo_path),
       taskRef: String(row.task_ref),
       headCommit: String(row.head_commit),
       baseCommit: String(row.base_commit),
