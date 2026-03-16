@@ -1,0 +1,642 @@
+import { DatabaseSync } from "node:sqlite";
+import fs from "node:fs";
+import path from "node:path";
+import type {
+  CanonVersionRecord,
+  LeaseRecord,
+  MergeBatchRecord,
+  ObjectionRecord,
+  ProposalRecord,
+  ReviewReportRecord,
+  TaskEventRecord,
+  TaskRecord
+} from "./types.js";
+import { json, nowIso, parseJson } from "./util.js";
+
+export class OrchestratorDb {
+  readonly db: DatabaseSync;
+
+  constructor(dbPath: string) {
+    fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+    this.db = new DatabaseSync(dbPath);
+    this.db.exec("PRAGMA journal_mode = WAL;");
+    this.db.exec("PRAGMA foreign_keys = ON;");
+    this.migrate();
+  }
+
+  migrate(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS tasks (
+        id TEXT PRIMARY KEY,
+        type TEXT NOT NULL,
+        state TEXT NOT NULL,
+        goal TEXT NOT NULL,
+        instructions TEXT NOT NULL,
+        repo_path TEXT NOT NULL,
+        base_commit TEXT NOT NULL,
+        task_ref TEXT,
+        head_commit TEXT,
+        file_scope_json TEXT NOT NULL,
+        priority INTEGER NOT NULL,
+        urgent INTEGER NOT NULL DEFAULT 0,
+        parent_task_id TEXT,
+        proposal_id TEXT,
+        worker_pid INTEGER,
+        worktree_path TEXT,
+        refresh_count INTEGER NOT NULL DEFAULT 0,
+        canon_versions_seen_json TEXT NOT NULL,
+        objection_state TEXT NOT NULL DEFAULT 'none',
+        required_verification_json TEXT NOT NULL,
+        context_data_json TEXT NOT NULL,
+        output_json TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        terminal_reason TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS proposals (
+        id TEXT PRIMARY KEY,
+        source_task_id TEXT NOT NULL,
+        task_ref TEXT NOT NULL,
+        head_commit TEXT NOT NULL,
+        base_commit TEXT NOT NULL,
+        changed_files_json TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        state TEXT NOT NULL,
+        approval_status TEXT NOT NULL,
+        priority_override INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS review_reports (
+        id TEXT PRIMARY KEY,
+        proposal_id TEXT NOT NULL,
+        task_id TEXT NOT NULL,
+        verdict TEXT NOT NULL,
+        confidence TEXT NOT NULL,
+        tests_run_json TEXT NOT NULL,
+        assertions_checked_json TEXT NOT NULL,
+        blocking_issues_json TEXT NOT NULL,
+        recommended_followup_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS merge_batches (
+        id TEXT PRIMARY KEY,
+        repo_path TEXT NOT NULL,
+        proposal_ids_json TEXT NOT NULL,
+        proposal_refs_json TEXT NOT NULL,
+        target_head TEXT NOT NULL,
+        overlap_key TEXT NOT NULL,
+        state TEXT NOT NULL,
+        wait_started_at TEXT NOT NULL,
+        wait_until TEXT NOT NULL,
+        trigger_reason TEXT NOT NULL,
+        verification_result_json TEXT NOT NULL,
+        applied_commit TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS objections (
+        id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL,
+        agent_role TEXT NOT NULL,
+        level TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        rationale TEXT NOT NULL,
+        why_current_direction_is_wrong TEXT NOT NULL,
+        proposed_alternative TEXT NOT NULL,
+        affected_scope_json TEXT NOT NULL,
+        related_refs_json TEXT NOT NULL,
+        timestamp TEXT NOT NULL,
+        status TEXT NOT NULL,
+        manager_disposition TEXT,
+        disposition_at TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS task_events (
+        id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        details_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS leases (
+        scope_key TEXT PRIMARY KEY,
+        mode TEXT NOT NULL,
+        holder_id TEXT NOT NULL,
+        expires_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS canon_versions (
+        name TEXT PRIMARY KEY,
+        hash TEXT NOT NULL,
+        version TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+    `);
+  }
+
+  close(): void {
+    this.db.close();
+  }
+
+  upsertCanonVersions(records: CanonVersionRecord[]): void {
+    const stmt = this.db.prepare(`
+      INSERT INTO canon_versions (name, hash, version, updated_at)
+      VALUES (?, ?, ?, ?)
+      ON CONFLICT(name) DO UPDATE SET
+        hash = excluded.hash,
+        version = excluded.version,
+        updated_at = excluded.updated_at
+    `);
+    for (const record of records) {
+      stmt.run(record.name, record.hash, record.version, record.updatedAt);
+    }
+  }
+
+  listCanonVersions(): CanonVersionRecord[] {
+    const rows = this.db.prepare("SELECT name, hash, version, updated_at FROM canon_versions ORDER BY name").all() as Array<Record<string, unknown>>;
+    return rows.map((row) => ({
+      name: String(row.name),
+      hash: String(row.hash),
+      version: String(row.version),
+      updatedAt: String(row.updated_at)
+    }));
+  }
+
+  insertTask(task: TaskRecord): void {
+    this.db
+      .prepare(`
+        INSERT INTO tasks (
+          id, type, state, goal, instructions, repo_path, base_commit, task_ref, head_commit,
+          file_scope_json, priority, urgent, parent_task_id, proposal_id, worker_pid, worktree_path,
+          refresh_count, canon_versions_seen_json, objection_state, required_verification_json,
+          context_data_json, output_json, created_at, updated_at, terminal_reason
+        ) VALUES (
+          ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+        )
+      `)
+      .run(
+        task.id,
+        task.type,
+        task.state,
+        task.goal,
+        task.instructions,
+        task.repoPath,
+        task.baseCommit,
+        task.taskRef,
+        task.headCommit,
+        json(task.fileScope),
+        task.priority,
+        task.urgent ? 1 : 0,
+        task.parentTaskId,
+        task.proposalId,
+        task.workerPid,
+        task.worktreePath,
+        task.refreshCount,
+        json(task.canonVersionsSeen),
+        task.objectionState,
+        json(task.requiredVerification),
+        json(task.contextData),
+        task.output ? json(task.output) : null,
+        task.createdAt,
+        task.updatedAt,
+        task.terminalReason
+      );
+  }
+
+  updateTask(task: TaskRecord): void {
+    this.db
+      .prepare(`
+        UPDATE tasks SET
+          type = ?, state = ?, goal = ?, instructions = ?, repo_path = ?, base_commit = ?, task_ref = ?, head_commit = ?,
+          file_scope_json = ?, priority = ?, urgent = ?, parent_task_id = ?, proposal_id = ?, worker_pid = ?, worktree_path = ?,
+          refresh_count = ?, canon_versions_seen_json = ?, objection_state = ?, required_verification_json = ?, context_data_json = ?,
+          output_json = ?, updated_at = ?, terminal_reason = ?
+        WHERE id = ?
+      `)
+      .run(
+        task.type,
+        task.state,
+        task.goal,
+        task.instructions,
+        task.repoPath,
+        task.baseCommit,
+        task.taskRef,
+        task.headCommit,
+        json(task.fileScope),
+        task.priority,
+        task.urgent ? 1 : 0,
+        task.parentTaskId,
+        task.proposalId,
+        task.workerPid,
+        task.worktreePath,
+        task.refreshCount,
+        json(task.canonVersionsSeen),
+        task.objectionState,
+        json(task.requiredVerification),
+        json(task.contextData),
+        task.output ? json(task.output) : null,
+        task.updatedAt,
+        task.terminalReason,
+        task.id
+      );
+  }
+
+  getTask(taskId: string): TaskRecord | null {
+    const row = this.db.prepare("SELECT * FROM tasks WHERE id = ?").get(taskId) as Record<string, unknown> | undefined;
+    return row ? this.mapTask(row) : null;
+  }
+
+  listTasks(): TaskRecord[] {
+    const rows = this.db.prepare("SELECT * FROM tasks ORDER BY created_at DESC").all() as Array<Record<string, unknown>>;
+    return rows.map((row) => this.mapTask(row));
+  }
+
+  listTasksByStates(states: string[]): TaskRecord[] {
+    if (states.length === 0) {
+      return [];
+    }
+    const placeholders = states.map(() => "?").join(", ");
+    const rows = this.db.prepare(`SELECT * FROM tasks WHERE state IN (${placeholders}) ORDER BY priority DESC, created_at ASC`).all(...states) as Array<
+      Record<string, unknown>
+    >;
+    return rows.map((row) => this.mapTask(row));
+  }
+
+  insertProposal(proposal: ProposalRecord): void {
+    this.db
+      .prepare(`
+        INSERT INTO proposals (
+          id, source_task_id, task_ref, head_commit, base_commit, changed_files_json, summary, state,
+          approval_status, priority_override, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `)
+      .run(
+        proposal.id,
+        proposal.sourceTaskId,
+        proposal.taskRef,
+        proposal.headCommit,
+        proposal.baseCommit,
+        json(proposal.changedFiles),
+        proposal.summary,
+        proposal.state,
+        proposal.approvalStatus,
+        proposal.priorityOverride ? 1 : 0,
+        proposal.createdAt,
+        proposal.updatedAt
+      );
+  }
+
+  updateProposal(proposal: ProposalRecord): void {
+    this.db
+      .prepare(`
+        UPDATE proposals SET
+          source_task_id = ?, task_ref = ?, head_commit = ?, base_commit = ?, changed_files_json = ?,
+          summary = ?, state = ?, approval_status = ?, priority_override = ?, updated_at = ?
+        WHERE id = ?
+      `)
+      .run(
+        proposal.sourceTaskId,
+        proposal.taskRef,
+        proposal.headCommit,
+        proposal.baseCommit,
+        json(proposal.changedFiles),
+        proposal.summary,
+        proposal.state,
+        proposal.approvalStatus,
+        proposal.priorityOverride ? 1 : 0,
+        proposal.updatedAt,
+        proposal.id
+      );
+  }
+
+  getProposal(proposalId: string): ProposalRecord | null {
+    const row = this.db.prepare("SELECT * FROM proposals WHERE id = ?").get(proposalId) as Record<string, unknown> | undefined;
+    return row ? this.mapProposal(row) : null;
+  }
+
+  listProposals(): ProposalRecord[] {
+    const rows = this.db.prepare("SELECT * FROM proposals ORDER BY created_at DESC").all() as Array<Record<string, unknown>>;
+    return rows.map((row) => this.mapProposal(row));
+  }
+
+  listApprovedProposals(): ProposalRecord[] {
+    const rows = this.db
+      .prepare("SELECT * FROM proposals WHERE approval_status = 'approved' AND state IN ('approved', 'merge_waiting') ORDER BY created_at ASC")
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((row) => this.mapProposal(row));
+  }
+
+  insertReviewReport(report: ReviewReportRecord): void {
+    this.db
+      .prepare(`
+        INSERT INTO review_reports (
+          id, proposal_id, task_id, verdict, confidence, tests_run_json, assertions_checked_json,
+          blocking_issues_json, recommended_followup_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `)
+      .run(
+        report.id,
+        report.proposalId,
+        report.taskId,
+        report.verdict,
+        report.confidence,
+        json(report.testsRun),
+        json(report.assertionsChecked),
+        json(report.blockingIssues),
+        json(report.recommendedFollowup),
+        report.createdAt
+      );
+  }
+
+  listReviewReports(proposalId?: string): ReviewReportRecord[] {
+    const rows = proposalId
+      ? (this.db.prepare("SELECT * FROM review_reports WHERE proposal_id = ? ORDER BY created_at DESC").all(proposalId) as Array<Record<string, unknown>>)
+      : (this.db.prepare("SELECT * FROM review_reports ORDER BY created_at DESC").all() as Array<Record<string, unknown>>);
+    return rows.map((row) => this.mapReviewReport(row));
+  }
+
+  insertMergeBatch(batch: MergeBatchRecord): void {
+    this.db
+      .prepare(`
+        INSERT INTO merge_batches (
+          id, repo_path, proposal_ids_json, proposal_refs_json, target_head, overlap_key, state, wait_started_at,
+          wait_until, trigger_reason, verification_result_json, applied_commit, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `)
+      .run(
+        batch.id,
+        batch.repoPath,
+        json(batch.proposalIds),
+        json(batch.proposalRefs),
+        batch.targetHead,
+        batch.overlapKey,
+        batch.state,
+        batch.waitStartedAt,
+        batch.waitUntil,
+        batch.triggerReason,
+        json(batch.verificationResult),
+        batch.appliedCommit,
+        batch.createdAt,
+        batch.updatedAt
+      );
+  }
+
+  updateMergeBatch(batch: MergeBatchRecord): void {
+    this.db
+      .prepare(`
+        UPDATE merge_batches SET
+          repo_path = ?, proposal_ids_json = ?, proposal_refs_json = ?, target_head = ?, overlap_key = ?, state = ?,
+          wait_started_at = ?, wait_until = ?, trigger_reason = ?, verification_result_json = ?,
+          applied_commit = ?, updated_at = ?
+        WHERE id = ?
+      `)
+      .run(
+        batch.repoPath,
+        json(batch.proposalIds),
+        json(batch.proposalRefs),
+        batch.targetHead,
+        batch.overlapKey,
+        batch.state,
+        batch.waitStartedAt,
+        batch.waitUntil,
+        batch.triggerReason,
+        json(batch.verificationResult),
+        batch.appliedCommit,
+        batch.updatedAt,
+        batch.id
+      );
+  }
+
+  listMergeBatches(): MergeBatchRecord[] {
+    const rows = this.db.prepare("SELECT * FROM merge_batches ORDER BY created_at DESC").all() as Array<Record<string, unknown>>;
+    return rows.map((row) => this.mapMergeBatch(row));
+  }
+
+  getMergeBatch(batchId: string): MergeBatchRecord | null {
+    const row = this.db.prepare("SELECT * FROM merge_batches WHERE id = ?").get(batchId) as Record<string, unknown> | undefined;
+    return row ? this.mapMergeBatch(row) : null;
+  }
+
+  insertObjection(objection: ObjectionRecord): void {
+    this.db
+      .prepare(`
+        INSERT INTO objections (
+          id, task_id, agent_role, level, summary, rationale, why_current_direction_is_wrong, proposed_alternative,
+          affected_scope_json, related_refs_json, timestamp, status, manager_disposition, disposition_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `)
+      .run(
+        objection.id,
+        objection.taskId,
+        objection.agentRole,
+        objection.level,
+        objection.summary,
+        objection.rationale,
+        objection.whyCurrentDirectionIsWrong,
+        objection.proposedAlternative,
+        json(objection.affectedScope),
+        json(objection.relatedRefs),
+        objection.timestamp,
+        objection.status,
+        objection.managerDisposition,
+        objection.dispositionAt
+      );
+  }
+
+  updateObjection(objection: ObjectionRecord): void {
+    this.db
+      .prepare(`
+        UPDATE objections SET
+          task_id = ?, agent_role = ?, level = ?, summary = ?, rationale = ?, why_current_direction_is_wrong = ?,
+          proposed_alternative = ?, affected_scope_json = ?, related_refs_json = ?, timestamp = ?, status = ?,
+          manager_disposition = ?, disposition_at = ?
+        WHERE id = ?
+      `)
+      .run(
+        objection.taskId,
+        objection.agentRole,
+        objection.level,
+        objection.summary,
+        objection.rationale,
+        objection.whyCurrentDirectionIsWrong,
+        objection.proposedAlternative,
+        json(objection.affectedScope),
+        json(objection.relatedRefs),
+        objection.timestamp,
+        objection.status,
+        objection.managerDisposition,
+        objection.dispositionAt,
+        objection.id
+      );
+  }
+
+  getObjection(objectionId: string): ObjectionRecord | null {
+    const row = this.db.prepare("SELECT * FROM objections WHERE id = ?").get(objectionId) as Record<string, unknown> | undefined;
+    return row ? this.mapObjection(row) : null;
+  }
+
+  listObjections(): ObjectionRecord[] {
+    const rows = this.db.prepare("SELECT * FROM objections ORDER BY timestamp DESC").all() as Array<Record<string, unknown>>;
+    return rows.map((row) => this.mapObjection(row));
+  }
+
+  insertTaskEvent(event: TaskEventRecord): void {
+    this.db.prepare("INSERT INTO task_events (id, task_id, kind, details_json, created_at) VALUES (?, ?, ?, ?, ?)").run(
+      event.id,
+      event.taskId,
+      event.kind,
+      json(event.details),
+      event.createdAt
+    );
+  }
+
+  listTaskEvents(taskId?: string): TaskEventRecord[] {
+    const rows = taskId
+      ? (this.db.prepare("SELECT * FROM task_events WHERE task_id = ? ORDER BY created_at ASC").all(taskId) as Array<Record<string, unknown>>)
+      : (this.db.prepare("SELECT * FROM task_events ORDER BY created_at ASC").all() as Array<Record<string, unknown>>);
+    return rows.map((row) => this.mapTaskEvent(row));
+  }
+
+  upsertLease(lease: LeaseRecord): void {
+    this.db
+      .prepare(`
+        INSERT INTO leases (scope_key, mode, holder_id, expires_at)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(scope_key) DO UPDATE SET
+          mode = excluded.mode,
+          holder_id = excluded.holder_id,
+          expires_at = excluded.expires_at
+      `)
+      .run(lease.scopeKey, lease.mode, lease.holderId, lease.expiresAt);
+  }
+
+  releaseLease(scopeKey: string): void {
+    this.db.prepare("DELETE FROM leases WHERE scope_key = ?").run(scopeKey);
+  }
+
+  listLeases(): LeaseRecord[] {
+    const rows = this.db.prepare("SELECT * FROM leases ORDER BY scope_key ASC").all() as Array<Record<string, unknown>>;
+    return rows.map((row) => ({
+      scopeKey: String(row.scope_key),
+      mode: String(row.mode),
+      holderId: String(row.holder_id),
+      expiresAt: String(row.expires_at)
+    }));
+  }
+
+  private mapTask(row: Record<string, unknown>): TaskRecord {
+    return {
+      id: String(row.id),
+      type: row.type as TaskRecord["type"],
+      state: row.state as TaskRecord["state"],
+      goal: String(row.goal),
+      instructions: String(row.instructions),
+      repoPath: String(row.repo_path),
+      baseCommit: String(row.base_commit),
+      taskRef: row.task_ref ? String(row.task_ref) : null,
+      headCommit: row.head_commit ? String(row.head_commit) : null,
+      fileScope: parseJson(String(row.file_scope_json), []),
+      priority: Number(row.priority),
+      urgent: Number(row.urgent) === 1,
+      parentTaskId: row.parent_task_id ? String(row.parent_task_id) : null,
+      proposalId: row.proposal_id ? String(row.proposal_id) : null,
+      workerPid: row.worker_pid ? Number(row.worker_pid) : null,
+      worktreePath: row.worktree_path ? String(row.worktree_path) : null,
+      refreshCount: Number(row.refresh_count),
+      canonVersionsSeen: parseJson(String(row.canon_versions_seen_json), {}),
+      objectionState: row.objection_state as TaskRecord["objectionState"],
+      requiredVerification: parseJson(String(row.required_verification_json), []),
+      contextData: parseJson(String(row.context_data_json), {}),
+      output: row.output_json ? parseJson(String(row.output_json), null) : null,
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at),
+      terminalReason: row.terminal_reason ? String(row.terminal_reason) : null
+    };
+  }
+
+  private mapProposal(row: Record<string, unknown>): ProposalRecord {
+    return {
+      id: String(row.id),
+      sourceTaskId: String(row.source_task_id),
+      taskRef: String(row.task_ref),
+      headCommit: String(row.head_commit),
+      baseCommit: String(row.base_commit),
+      changedFiles: parseJson(String(row.changed_files_json), []),
+      summary: String(row.summary),
+      state: row.state as ProposalRecord["state"],
+      approvalStatus: row.approval_status as ProposalRecord["approvalStatus"],
+      priorityOverride: Number(row.priority_override) === 1,
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at)
+    };
+  }
+
+  private mapReviewReport(row: Record<string, unknown>): ReviewReportRecord {
+    return {
+      id: String(row.id),
+      proposalId: String(row.proposal_id),
+      taskId: String(row.task_id),
+      verdict: String(row.verdict),
+      confidence: String(row.confidence),
+      testsRun: parseJson(String(row.tests_run_json), []),
+      assertionsChecked: parseJson(String(row.assertions_checked_json), []),
+      blockingIssues: parseJson(String(row.blocking_issues_json), []),
+      recommendedFollowup: parseJson(String(row.recommended_followup_json), []),
+      createdAt: String(row.created_at)
+    };
+  }
+
+  private mapMergeBatch(row: Record<string, unknown>): MergeBatchRecord {
+    return {
+      id: String(row.id),
+      repoPath: String(row.repo_path),
+      proposalIds: parseJson(String(row.proposal_ids_json), []),
+      proposalRefs: parseJson(String(row.proposal_refs_json), []),
+      targetHead: String(row.target_head),
+      overlapKey: String(row.overlap_key),
+      state: row.state as MergeBatchRecord["state"],
+      waitStartedAt: String(row.wait_started_at),
+      waitUntil: String(row.wait_until),
+      triggerReason: String(row.trigger_reason),
+      verificationResult: parseJson(String(row.verification_result_json), {}),
+      appliedCommit: row.applied_commit ? String(row.applied_commit) : null,
+      createdAt: String(row.created_at),
+      updatedAt: String(row.updated_at)
+    };
+  }
+
+  private mapObjection(row: Record<string, unknown>): ObjectionRecord {
+    return {
+      id: String(row.id),
+      taskId: String(row.task_id),
+      agentRole: row.agent_role as ObjectionRecord["agentRole"],
+      level: row.level as ObjectionRecord["level"],
+      summary: String(row.summary),
+      rationale: String(row.rationale),
+      whyCurrentDirectionIsWrong: String(row.why_current_direction_is_wrong),
+      proposedAlternative: String(row.proposed_alternative),
+      affectedScope: parseJson(String(row.affected_scope_json), []),
+      relatedRefs: parseJson(String(row.related_refs_json), []),
+      timestamp: String(row.timestamp),
+      status: row.status as ObjectionRecord["status"],
+      managerDisposition: row.manager_disposition ? String(row.manager_disposition) : null,
+      dispositionAt: row.disposition_at ? String(row.disposition_at) : null
+    };
+  }
+
+  private mapTaskEvent(row: Record<string, unknown>): TaskEventRecord {
+    return {
+      id: String(row.id),
+      taskId: String(row.task_id),
+      kind: String(row.kind),
+      details: parseJson(String(row.details_json), {}),
+      createdAt: String(row.created_at)
+    };
+  }
+}

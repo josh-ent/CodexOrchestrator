@@ -1,0 +1,4 @@
+node_modules/
+dist/
+.orchestrator/
+CANON_INDEX.json

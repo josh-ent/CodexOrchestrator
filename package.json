@@ -1,0 +1,23 @@
+{
+  "name": "codex-orchestrator",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Local-first Codex multi-agent orchestrator with shared canon, objections, scheduling, and merge execution.",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "start": "node dist/src/cli.js daemon start",
+    "daemon": "node dist/src/cli.js daemon start",
+    "cli": "node dist/src/cli.js",
+    "mcp-server": "node dist/src/mcp-server.js",
+    "test": "node --test dist/tests/**/*.test.js",
+    "test:src": "node --test --experimental-strip-types tests/**/*.test.ts"
+  },
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.5.2",
+    "typescript": "^5.9.2"
+  }
+}
