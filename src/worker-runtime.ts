@@ -27,7 +27,15 @@ export function readSessionStatus(runtimeRoot: string, taskId: string): SessionH
   if (!fs.existsSync(statusPath)) {
     return null;
   }
-  return JSON.parse(fs.readFileSync(statusPath, "utf8")) as SessionHostStatus;
+  const raw = fs.readFileSync(statusPath, "utf8").trim();
+  if (!raw) {
+    return null;
+  }
+  try {
+    return JSON.parse(raw) as SessionHostStatus;
+  } catch {
+    return null;
+  }
 }
 
 export function sessionHostLaunchArgs(metaUrl: string): string[] {

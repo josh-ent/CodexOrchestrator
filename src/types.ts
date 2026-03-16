@@ -29,6 +29,13 @@ export interface CanonIndex {
   docs: Record<string, CanonVersionRecord>;
 }
 
+export interface TokenUsage {
+  inputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+}
+
 export interface FormalObjectionPayload {
   summary: string;
   rationale: string;
@@ -106,6 +113,10 @@ export interface TaskRecord {
   lastCheckpointAt: string | null;
   lastSeenPid: number | null;
   recoveryStatus: RecoveryStatus;
+  inputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
   refreshCount: number;
   canonVersionsSeen: Record<string, string>;
   objectionState: "none" | "concern" | "formal_objection";
@@ -212,6 +223,7 @@ export interface SessionHostStatus {
   startedAt: string;
   exitCode: number | null;
   error: string | null;
+  usage: TokenUsage;
   lastMessagePath: string;
   eventPath: string;
   logPath: string;

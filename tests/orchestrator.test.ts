@@ -1,99 +1,22 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
-import process from "node:process";
 import { execFileSync } from "node:child_process";
 import { createOrchestrator } from "../src/orchestrator.js";
+import {
+  implementOutput,
+  makeRoot,
+  mergeOutput,
+  pump,
+  pumpUntil,
+  reviewOutput,
+  setFakeWorkerEnv,
+  wait,
+  writeScenario
+} from "./test-helpers.js";
 
-function writeCanon(root: string): void {
-  fs.writeFileSync(path.join(root, "MISSION.md"), "# Mission\n");
-  fs.writeFileSync(path.join(root, "PLAN.md"), "# Plan\n");
-  fs.writeFileSync(path.join(root, "DECISIONS.md"), "# Decisions\n");
-  fs.writeFileSync(path.join(root, "ARCHITECTURE.md"), "# Architecture\n");
-}
-
-function initGitRepo(repoPath: string): void {
-  execFileSync("git", ["init"], { cwd: repoPath });
-  execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repoPath });
-  execFileSync("git", ["config", "user.name", "Test User"], { cwd: repoPath });
-  fs.writeFileSync(path.join(repoPath, "README.md"), "# temp\n");
-  execFileSync("git", ["add", "."], { cwd: repoPath });
-  execFileSync("git", ["commit", "-m", "init"], { cwd: repoPath });
-}
-
-function makeRoot(): { root: string; targetRepo: string; scenarioDir: string } {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "orchestrator-root-"));
-  writeCanon(root);
-  const targetRepo = path.join(root, "target");
-  fs.mkdirSync(targetRepo);
-  initGitRepo(targetRepo);
-  const scenarioDir = path.join(root, "scenarios");
-  fs.mkdirSync(scenarioDir);
-  return { root, targetRepo, scenarioDir };
-}
-
-function setFakeWorkerEnv(scenarioDir: string, extra: Record<string, string> = {}): () => void {
-  const keys = [
-    "ORCHESTRATOR_WORKER_COMMAND",
-    "ORCHESTRATOR_WORKER_ARGS_JSON",
-    "ORCHESTRATOR_FAKE_SCENARIO_DIR",
-    "ORCHESTRATOR_MERGE_WAIT_MS"
-  ] as const;
-  const previous = new Map<string, string | undefined>();
-  for (const key of keys) {
-    previous.set(key, process.env[key]);
-  }
-  process.env.ORCHESTRATOR_WORKER_COMMAND = process.execPath;
-  process.env.ORCHESTRATOR_WORKER_ARGS_JSON = JSON.stringify([path.join(process.cwd(), "dist/tests/helpers/fake-codex.js")]);
-  process.env.ORCHESTRATOR_FAKE_SCENARIO_DIR = scenarioDir;
-  for (const [key, value] of Object.entries(extra)) {
-    process.env[key] = value;
-  }
-  return () => {
-    for (const key of keys) {
-      const value = previous.get(key);
-      if (value === undefined) {
-        delete process.env[key];
-      } else {
-        process.env[key] = value;
-      }
-    }
-    for (const key of Object.keys(extra)) {
-      if (!keys.includes(key as (typeof keys)[number])) {
-        delete process.env[key];
-      }
-    }
-  };
-}
-
-function writeScenario(scenarioDir: string, taskId: string, value: Record<string, unknown>): void {
-  fs.writeFileSync(path.join(scenarioDir, `${taskId}.json`), JSON.stringify(value, null, 2));
-}
-
-async function wait(ms: number): Promise<void> {
-  await new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-async function pumpUntil<T>(
-  orchestrator: Awaited<ReturnType<typeof createOrchestrator>>,
-  read: () => T,
-  predicate: (value: T) => boolean,
-  message: string
-): Promise<T> {
-  for (let attempt = 0; attempt < 80; attempt += 1) {
-    await (orchestrator as unknown as { tick(): Promise<void> }).tick();
-    const value = read();
-    if (predicate(value)) {
-      return value;
-    }
-    await wait(50);
-  }
-  assert.fail(message);
-}
-
-test("implement task runs in a session and creates a proposal ref handoff", async () => {
+test("implement task runs in a session, records tokens, and creates a proposal ref handoff", async () => {
   const { root, targetRepo, scenarioDir } = makeRoot();
   const restoreEnv = setFakeWorkerEnv(scenarioDir);
   try {
@@ -106,17 +29,8 @@ test("implement task runs in a session and creates a proposal ref handoff", asyn
     writeScenario(scenarioDir, task.id, {
       start: {
         writeFile: { path: "feature.txt", content: "new feature\n" },
-        finalOutput: {
-          summary: "implemented",
-          doc_change_suggestions: [],
-          concerns: [],
-          formal_objection: null,
-          refreshes: [],
-          acceptance_result: "accepted",
-          tests_run: [],
-          known_risks: [],
-          followups: []
-        }
+        usage: { input_tokens: 1200, cached_input_tokens: 300, output_tokens: 80, total_tokens: 1280 },
+        finalOutput: implementOutput()
       }
     });
 
@@ -125,6 +39,8 @@ test("implement task runs in a session and creates a proposal ref handoff", asyn
     assert.ok(finished.sessionId);
     assert.ok(finished.taskRef);
     assert.ok(finished.headCommit);
+    assert.equal(finished.totalTokens, 1280);
+    assert.equal(finished.inputTokens, 1200);
     const proposal = orchestrator.getProposal(finished.proposalId!);
     assert.ok(proposal);
     assert.equal(proposal!.repoPath, targetRepo);
@@ -135,7 +51,76 @@ test("implement task runs in a session and creates a proposal ref handoff", asyn
   }
 });
 
-test("live formal objections pause the task immediately", async () => {
+test("full happy path runs implement, review, approval, and merge end to end", async () => {
+  const { root, targetRepo, scenarioDir } = makeRoot();
+  const restoreEnv = setFakeWorkerEnv(scenarioDir, { ORCHESTRATOR_MERGE_WAIT_MS: "0" });
+  try {
+    const orchestrator = await createOrchestrator(root);
+    const implementTask = await orchestrator.createTask({
+      type: "implement",
+      repoPath: targetRepo,
+      goal: "Deliver change"
+    });
+    writeScenario(scenarioDir, implementTask.id, {
+      start: {
+        writeFile: { path: "feature.txt", content: "happy path\n" },
+        finalOutput: implementOutput("implemented happy path")
+      }
+    });
+
+    const implemented = await pumpUntil(
+      orchestrator,
+      () => orchestrator.getTask(implementTask.id),
+      (value) => value?.state === "succeeded",
+      "implement task did not finish"
+    );
+    const proposalId = implemented!.proposalId!;
+    const reviewTask = await orchestrator.createTask({
+      type: "review",
+      repoPath: targetRepo,
+      goal: "Review proposal",
+      proposalId
+    });
+    writeScenario(scenarioDir, reviewTask.id, {
+      start: {
+        finalOutput: reviewOutput("approve")
+      }
+    });
+
+    const reviewed = await pumpUntil(orchestrator, () => orchestrator.getTask(reviewTask.id), (value) => value?.state === "succeeded", "review task did not finish");
+    assert.ok(reviewed);
+    await orchestrator.approveProposal(proposalId, true);
+
+    const mergeTask = await pumpUntil(
+      orchestrator,
+      () => orchestrator.listTasks().find((item) => item.type === "merge"),
+      (value) => Boolean(value),
+      "merge task was not queued"
+    );
+    writeScenario(scenarioDir, mergeTask!.id, {
+      start: {
+        finalOutput: mergeOutput("merge succeeded")
+      }
+    });
+
+    const merged = await pumpUntil(
+      orchestrator,
+      () => orchestrator.getTask(mergeTask!.id),
+      (value) => value?.state === "succeeded",
+      "merge task did not finish"
+    );
+    assert.ok(merged);
+    const proposal = orchestrator.getProposal(proposalId);
+    assert.equal(proposal?.state, "applied");
+    const batch = orchestrator.listMergeBatches()[0];
+    assert.equal(batch?.state, "applied");
+    await orchestrator.shutdown();
+  } finally {
+    restoreEnv();
+  }
+});
+
+test("live formal objections pause the task immediately and can be resolved back into resume flow", async () => {
   const { root, targetRepo, scenarioDir } = makeRoot();
   const restoreEnv = setFakeWorkerEnv(scenarioDir);
   try {
@@ -161,15 +146,22 @@ test("live formal objections pause the task immediately", async () => {
           }
         ],
         holdOpenMs: 1000
+      },
+      resume: {
+        writeFile: { path: "fixed.txt", content: "resumed\n" },
+        finalOutput: implementOutput("implemented after objection")
       }
     });
 
     const paused = await pumpUntil(orchestrator, () => orchestrator.getTask(task.id), (value) => value?.state === "waiting", "formal objection did not pause task");
     assert.ok(paused);
     assert.equal(paused.objectionState, "formal_objection");
-    const objections = orchestrator.listObjections();
-    assert.equal(objections.length, 1);
-    assert.equal(objections[0]!.status, "open");
+    const objection = orchestrator.listObjections()[0];
+    assert.ok(objection);
+    await orchestrator.resolveObjection(objection!.id, { managerDisposition: "Proceed with the simpler path", reopenTask: true });
+
+    const finished = await pumpUntil(orchestrator, () => orchestrator.getTask(task.id), (value) => value?.state === "succeeded", "task did not resume after objection");
+    assert.ok(finished);
     await orchestrator.shutdown();
   } finally {
     restoreEnv();
@@ -189,17 +181,7 @@ test("review tasks inherit the proposal repository", async () => {
     writeScenario(scenarioDir, implementTask.id, {
       start: {
         writeFile: { path: "review.txt", content: "review me\n" },
-        finalOutput: {
-          summary: "implemented",
-          doc_change_suggestions: [],
-          concerns: [],
-          formal_objection: null,
-          refreshes: [],
-          acceptance_result: "accepted",
-          tests_run: [],
-          known_risks: [],
-          followups: []
-        }
+        finalOutput: implementOutput()
       }
     });
 
@@ -238,17 +220,7 @@ test("restart recovery schedules session resume and completes the task", async (
       },
       resume: {
         writeFile: { path: "resumed.txt", content: "resumed\n" },
-        finalOutput: {
-          summary: "implemented after resume",
-          doc_change_suggestions: [],
-          concerns: [],
-          formal_objection: null,
-          refreshes: [],
-          acceptance_result: "accepted",
-          tests_run: [],
-          known_risks: [],
-          followups: []
-        }
+        finalOutput: implementOutput("implemented after resume")
       }
     });
 
@@ -277,6 +249,160 @@ test("restart recovery schedules session resume and completes the task", async (
   }
 });
 
+test("bootstrap fallback is scheduled when a running task has worktree state but no session id", async () => {
+  const { root, targetRepo, scenarioDir } = makeRoot();
+  const restoreEnv = setFakeWorkerEnv(scenarioDir);
+  try {
+    let orchestrator = await createOrchestrator(root);
+    const task = await orchestrator.createTask({
+      type: "implement",
+      repoPath: targetRepo,
+      goal: "Recover from missing session id"
+    });
+    writeScenario(scenarioDir, task.id, {
+      start: {
+        holdOpenMs: 5000
+      },
+      bootstrap: {
+        writeFile: { path: "bootstrapped.txt", content: "bootstrapped\n" },
+        finalOutput: implementOutput("implemented after bootstrap")
+      }
+    });
+
+    const running = await pumpUntil(orchestrator, () => orchestrator.getTask(task.id), (value) => value?.state === "running", "task did not start");
+    const mutable = orchestrator.getTask(task.id)!;
+    mutable.sessionId = null;
+    mutable.updatedAt = new Date().toISOString();
+    orchestrator.db.updateTask(mutable);
+    process.kill(running!.workerPid!, "SIGTERM");
+    await wait(100);
+    await orchestrator.shutdown();
+
+    orchestrator = await createOrchestrator(root);
+    const recovered = orchestrator.getTask(task.id);
+    assert.ok(recovered);
+    assert.equal(recovered!.state, "queued");
+    assert.equal(recovered!.sessionMode, "bootstrap");
+    assert.equal(recovered!.recoveryStatus, "bootstrapped");
+    const finished = await pumpUntil(orchestrator, () => orchestrator.getTask(task.id), (value) => value?.state === "succeeded", "bootstrapped task did not finish");
+    assert.ok(finished);
+    await orchestrator.shutdown();
+  } finally {
+    restoreEnv();
+  }
+});
+
+test("merge batching groups overlapping approved proposals by count trigger", async () => {
+  const { root, targetRepo, scenarioDir } = makeRoot();
+  const restoreEnv = setFakeWorkerEnv(scenarioDir, { ORCHESTRATOR_MERGE_WAIT_MS: "100000" });
+  try {
+    fs.writeFileSync(path.join(targetRepo, "shared.txt"), "alpha\nbeta\ngamma\n");
+    execFileSync("git", ["add", "shared.txt"], { cwd: targetRepo });
+    execFileSync("git", ["commit", "-m", "add shared file"], { cwd: targetRepo });
+    const orchestrator = await createOrchestrator(root);
+    for (const [index, content] of ["task-one\nbeta\ngamma\n", "alpha\nbeta\ntask-two\n"].entries()) {
+      const task = await orchestrator.createTask({
+        type: "implement",
+        repoPath: targetRepo,
+        goal: `Change ${index + 1}`
+      });
+      writeScenario(scenarioDir, task.id, {
+        start: {
+          writeFile: { path: "shared.txt", content },
+          finalOutput: implementOutput(`implemented ${index + 1}`)
+        }
+      });
+      const finished = await pumpUntil(orchestrator, () => orchestrator.getTask(task.id), (value) => value?.state === "succeeded", "implement task did not finish");
+      await orchestrator.approveProposal(finished!.proposalId!);
+    }
+
+    await pump(orchestrator);
+    const batch = orchestrator.listMergeBatches()[0];
+    assert.ok(batch);
+    assert.equal(batch.proposalIds.length, 2);
+    const mergeTask = await pumpUntil(
+      orchestrator,
+      () => orchestrator.listTasks().find((item) => item.type === "merge"),
+      (value) => Boolean(value),
+      "merge task was not queued for grouped proposals"
+    );
+    assert.ok(mergeTask);
+    await orchestrator.shutdown();
+  } finally {
+    restoreEnv();
+  }
+});
+
+test("merge batching queues a single approved proposal by timeout trigger", async () => {
+  const { root, targetRepo, scenarioDir } = makeRoot();
+  const restoreEnv = setFakeWorkerEnv(scenarioDir, { ORCHESTRATOR_MERGE_WAIT_MS: "0" });
+  try {
+    const orchestrator = await createOrchestrator(root);
+    const task = await orchestrator.createTask({
+      type: "implement",
+      repoPath: targetRepo,
+      goal: "Single proposal timeout"
+    });
+    writeScenario(scenarioDir, task.id, {
+      start: {
+        writeFile: { path: "timeout.txt", content: "timeout\n" },
+        finalOutput: implementOutput()
+      }
+    });
+    const finished = await pumpUntil(orchestrator, () => orchestrator.getTask(task.id), (value) => value?.state === "succeeded", "implement task did not finish");
+    await orchestrator.approveProposal(finished!.proposalId!);
+
+    const mergeTask = await pumpUntil(
+      orchestrator,
+      () => orchestrator.listTasks().find((item) => item.type === "merge"),
+      (value) => Boolean(value),
+      "merge task was not queued by timeout"
+    );
+    assert.ok(mergeTask);
+    await orchestrator.shutdown();
+  } finally {
+    restoreEnv();
+  }
+});
+
+test("canon refresh events update the task worldview", async () => {
+  const { root, targetRepo, scenarioDir } = makeRoot();
+  const restoreEnv = setFakeWorkerEnv(scenarioDir);
+  try {
+    const orchestrator = await createOrchestrator(root);
+    const task = await orchestrator.createTask({
+      type: "implement",
+      repoPath: targetRepo,
+      goal: "Observe canon refresh"
+    });
+    writeScenario(scenarioDir, task.id, {
+      start: {
+        events: [
+          {
+            type: "checkpoint",
+            payload: { canon_versions: { "MISSION.md": "aaaa" }, stage: "task_start" }
+          },
+          {
+            type: "canon_refresh",
+            payload: { canon_versions: { "MISSION.md": "bbbb" }, reason: "updated plan" }
+          }
+        ],
+        writeFile: { path: "canon.txt", content: "canon\n" },
+        finalOutput: implementOutput()
+      }
+    });
+
+    const finished = await pumpUntil(orchestrator, () => orchestrator.getTask(task.id), (value) => value?.state === "succeeded", "task did not finish");
+    assert.equal(finished?.canonVersionsSeen["MISSION.md"], "bbbb");
+    const events = orchestrator.getTaskEvents(task.id);
+    assert.ok(events.some((event) => event.kind === "checkpoint"));
+    assert.ok(events.some((event) => event.kind === "canon_refresh"));
+    await orchestrator.shutdown();
+  } finally {
+    restoreEnv();
+  }
+});
+
 test("dirty main worktree blocks merge apply and marks the batch conflicted", async () => {
   const { root, targetRepo, scenarioDir } = makeRoot();
   const restoreEnv = setFakeWorkerEnv(scenarioDir, { ORCHESTRATOR_MERGE_WAIT_MS: "0" });
@@ -290,17 +416,7 @@ test("dirty main worktree blocks merge apply and marks the batch conflicted", as
     writeScenario(scenarioDir, task.id, {
       start: {
         writeFile: { path: "merge.txt", content: "candidate\n" },
-        finalOutput: {
-          summary: "implemented",
-          doc_change_suggestions: [],
-          concerns: [],
-          formal_objection: null,
-          refreshes: [],
-          acceptance_result: "accepted",
-          tests_run: [],
-          known_risks: [],
-          followups: []
-        }
+        finalOutput: implementOutput()
       }
     });
 

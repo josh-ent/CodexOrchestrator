@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
 import { spawn } from "node:child_process";
-import type { SessionHostStatus, SessionMode } from "./types.js";
+import type { SessionHostStatus, SessionMode, TokenUsage } from "./types.js";
 
 interface Args {
   mode: SessionMode;
@@ -77,8 +77,6 @@ function buildCommand(args: Args): string[] {
     args.worktreePath,
     "-s",
     "workspace-write",
-    "-a",
-    "never",
     "-o",
     args.lastMessagePath
   ];
@@ -96,6 +94,12 @@ async function main(): Promise<void> {
   fs.writeFileSync(args.logPath, "");
 
   let sessionId = args.sessionId;
+  let usage: TokenUsage = {
+    inputTokens: 0,
+    cachedInputTokens: 0,
+    outputTokens: 0,
+    totalTokens: 0
+  };
   const startedAt = new Date().toISOString();
   const baseStatus: SessionHostStatus = {
     taskId: args.taskId,
@@ -107,6 +111,7 @@ async function main(): Promise<void> {
     startedAt,
     exitCode: null,
     error: null,
+    usage,
     lastMessagePath: args.lastMessagePath,
     eventPath: args.eventPath,
     logPath: args.logPath
@@ -128,6 +133,7 @@ async function main(): Promise<void> {
       ...baseStatus,
       sessionId,
       state,
+      usage,
       updatedAt: new Date().toISOString(),
       ...extra
     });
@@ -152,6 +158,19 @@ async function main(): Promise<void> {
           continue;
         }
         if (event.type === "turn.started") {
+          update("running");
+          continue;
+        }
+        if (event.type === "turn.completed" && typeof event.usage === "object" && event.usage) {
+          const eventUsage = event.usage as Record<string, unknown>;
+          usage = {
+            inputTokens: Number(eventUsage.input_tokens ?? 0),
+            cachedInputTokens: Number(eventUsage.cached_input_tokens ?? 0),
+            outputTokens: Number(eventUsage.output_tokens ?? 0),
+            totalTokens:
+              Number(eventUsage.total_tokens ?? 0) ||
+              Number(eventUsage.input_tokens ?? 0) + Number(eventUsage.output_tokens ?? 0)
+          };
           update("running");
         }
       } catch {

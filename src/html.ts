@@ -24,6 +24,15 @@ export function renderDashboard(params: {
   mergeBatches: MergeBatchRecord[];
   repoLocks: RepoLockRecord[];
 }): string {
+  const tokenTotals = params.tasks.reduce(
+    (accumulator, task) => ({
+      inputTokens: accumulator.inputTokens + task.inputTokens,
+      cachedInputTokens: accumulator.cachedInputTokens + task.cachedInputTokens,
+      outputTokens: accumulator.outputTokens + task.outputTokens,
+      totalTokens: accumulator.totalTokens + task.totalTokens
+    }),
+    { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, totalTokens: 0 }
+  );
   return `<!doctype html>
 <html>
   <head>
@@ -47,16 +56,21 @@ export function renderDashboard(params: {
       <div class="card"><strong>Urgent Capacity</strong><div>${params.scheduler.urgentCapacity}</div></div>
       <div class="card"><strong>Running Normal</strong><div>${params.scheduler.runningNormal}</div></div>
       <div class="card"><strong>Running Urgent</strong><div>${params.scheduler.runningUrgent}</div></div>
+      <div class="card"><strong>Total Tokens</strong><div>${tokenTotals.totalTokens}</div></div>
+      <div class="card"><strong>Input Tokens</strong><div>${tokenTotals.inputTokens}</div></div>
+      <div class="card"><strong>Cached Input</strong><div>${tokenTotals.cachedInputTokens}</div></div>
+      <div class="card"><strong>Output Tokens</strong><div>${tokenTotals.outputTokens}</div></div>
     </div>
     <h2>Tasks</h2>
     ${table(
-      ["ID", "Type", "State", "Session", "Recovery", "Goal", "Ref", "Updated"],
+      ["ID", "Type", "State", "Session", "Recovery", "Total Tokens", "Goal", "Ref", "Updated"],
       params.tasks.slice(0, 40).map((task) => [
         `<code>${escapeHtml(task.id)}</code>`,
         escapeHtml(task.type),
         escapeHtml(task.state),
         escapeHtml(`${task.sessionMode}/${task.sessionState}`),
         escapeHtml(task.recoveryStatus),
+        String(task.totalTokens),
         escapeHtml(task.goal),
         escapeHtml(task.taskRef ?? ""),
         escapeHtml(task.updatedAt)

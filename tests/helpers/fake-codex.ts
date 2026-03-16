@@ -14,6 +14,12 @@ interface FakeStep {
   writeFile?: { path: string; content: string };
   events?: FakeEvent[];
   finalOutput?: Record<string, unknown>;
+  usage?: {
+    input_tokens?: number;
+    cached_input_tokens?: number;
+    output_tokens?: number;
+    total_tokens?: number;
+  };
   exitCode?: number;
 }
 
@@ -37,6 +43,11 @@ function parseTaskType(prompt: string): string {
     throw new Error("Missing task type in prompt");
   }
   return match[1]!.trim();
+}
+
+function parseRunMode(prompt: string): "start" | "resume" | "bootstrap" | null {
+  const match = prompt.match(/^- Current run mode: (.+)$/m);
+  return match ? (match[1]!.trim() as "start" | "resume" | "bootstrap") : null;
 }
 
 function parseEventPath(prompt: string): string {
@@ -112,7 +123,7 @@ async function main(): Promise<void> {
 
   const argv = process.argv.slice(2);
   const isResume = argv[0] === "exec" && argv[1] === "resume";
-  const mode = isResume ? "resume" : "start";
+  const mode = parseRunMode(stdin) ?? (isResume ? "resume" : "start");
   const providedSessionId = isResume ? argv[2] ?? null : null;
   const outputPath = parseOutputPath(argv);
   const taskId = parseTaskId(stdin);
@@ -144,7 +155,12 @@ async function main(): Promise<void> {
   }
 
   fs.writeFileSync(outputPath, JSON.stringify(step?.finalOutput ?? defaultFinalOutput(taskType), null, 2));
-  process.stdout.write(`${JSON.stringify({ type: "turn.completed" })}\n`);
+  process.stdout.write(
+    `${JSON.stringify({
+      type: "turn.completed",
+      usage: step?.usage ?? { input_tokens: 100, cached_input_tokens: 0, output_tokens: 25, total_tokens: 125 }
+    })}\n`
+  );
   process.exitCode = step?.exitCode ?? 0;
 }
 

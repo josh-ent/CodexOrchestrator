@@ -114,6 +114,10 @@ export class Orchestrator {
         task.sessionId = status.sessionId ?? task.sessionId;
         task.sessionState = status.state;
         task.recoveryStatus = "reattached";
+        task.inputTokens = status.usage.inputTokens;
+        task.cachedInputTokens = status.usage.cachedInputTokens;
+        task.outputTokens = status.usage.outputTokens;
+        task.totalTokens = status.usage.totalTokens;
         task.updatedAt = nowIso();
         this.db.updateTask(task);
         this.recordTaskEvent(task.id, "session_reconnected", { hostPid: status.hostPid, sessionId: status.sessionId });
@@ -187,6 +191,10 @@ export class Orchestrator {
       lastCheckpointAt: null,
       lastSeenPid: null,
       recoveryStatus: "none",
+      inputTokens: 0,
+      cachedInputTokens: 0,
+      outputTokens: 0,
+      totalTokens: 0,
       refreshCount: 0,
       canonVersionsSeen: this.versionMap(canonIndex),
       objectionState: "none",
@@ -265,6 +273,10 @@ export class Orchestrator {
       lastCheckpointAt: task.lastCheckpointAt,
       lastSeenPid: task.lastSeenPid,
       recoveryStatus: task.recoveryStatus,
+      inputTokens: task.inputTokens,
+      cachedInputTokens: task.cachedInputTokens,
+      outputTokens: task.outputTokens,
+      totalTokens: task.totalTokens,
       runtimeStatus: this.readSessionStatus(taskId)
     };
   }
@@ -329,6 +341,7 @@ export class Orchestrator {
       task.sessionMode = task.sessionId ? "resume" : "bootstrap";
       task.sessionState = "idle";
       task.objectionState = "none";
+      task.terminalReason = null;
       task.updatedAt = nowIso();
       this.db.updateTask(task);
       this.recordTaskEvent(task.id, "requeued_after_objection", { objectionId, sessionMode: task.sessionMode });
@@ -423,6 +436,10 @@ export class Orchestrator {
       latest.sessionState = status.state;
       latest.lastSeenPid = status.hostPid;
       latest.workerPid = status.hostPid;
+      latest.inputTokens = status.usage.inputTokens;
+      latest.cachedInputTokens = status.usage.cachedInputTokens;
+      latest.outputTokens = status.usage.outputTokens;
+      latest.totalTokens = status.usage.totalTokens;
       latest.updatedAt = nowIso();
       this.db.updateTask(latest);
 
@@ -513,6 +530,10 @@ export class Orchestrator {
     current.output = readWorkerResult(current.type, status.lastMessagePath);
     current.sessionId = status.sessionId ?? current.sessionId;
     current.sessionState = status.state;
+    current.inputTokens = status.usage.inputTokens;
+    current.cachedInputTokens = status.usage.cachedInputTokens;
+    current.outputTokens = status.usage.outputTokens;
+    current.totalTokens = status.usage.totalTokens;
 
     if (current.output?.refreshes?.length) {
       current.refreshCount += current.output.refreshes.length;
@@ -879,6 +900,8 @@ export class Orchestrator {
     payload: NonNullable<WorkerResult["formal_objection"]>,
     source: "live_event" | "worker_final_output"
   ): void {
+    const status = this.readSessionStatus(task.id);
+    task.sessionId = status?.sessionId ?? task.sessionId;
     const existing = this.db.listObjections().find((objection) => objection.taskId === task.id && objection.status === "open");
     if (existing) {
       return;

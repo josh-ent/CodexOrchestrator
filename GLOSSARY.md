@@ -45,6 +45,10 @@ This file defines the canonical terms used by the orchestrator codebase.
   - The orchestrator's recorded recovery outcome for a task after interruption or restart.
   - Valid values: `none`, `reattached`, `resumed`, `bootstrapped`, `stale`, `failed`.
 
+- `token usage`
+  - The recorded token consumption for a task run.
+  - Canonical fields: `inputTokens`, `cachedInputTokens`, `outputTokens`, `totalTokens`.
+
 ## State Terms
 
 - `task state`

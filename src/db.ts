@@ -51,6 +51,10 @@ export class OrchestratorDb {
         last_checkpoint_at TEXT,
         last_seen_pid INTEGER,
         recovery_status TEXT NOT NULL DEFAULT 'none',
+        input_tokens INTEGER NOT NULL DEFAULT 0,
+        cached_input_tokens INTEGER NOT NULL DEFAULT 0,
+        output_tokens INTEGER NOT NULL DEFAULT 0,
+        total_tokens INTEGER NOT NULL DEFAULT 0,
         refresh_count INTEGER NOT NULL DEFAULT 0,
         canon_versions_seen_json TEXT NOT NULL,
         objection_state TEXT NOT NULL DEFAULT 'none',
@@ -162,6 +166,10 @@ export class OrchestratorDb {
     this.ensureColumn("tasks", "last_checkpoint_at", "TEXT");
     this.ensureColumn("tasks", "last_seen_pid", "INTEGER");
     this.ensureColumn("tasks", "recovery_status", "TEXT NOT NULL DEFAULT 'none'");
+    this.ensureColumn("tasks", "input_tokens", "INTEGER NOT NULL DEFAULT 0");
+    this.ensureColumn("tasks", "cached_input_tokens", "INTEGER NOT NULL DEFAULT 0");
+    this.ensureColumn("tasks", "output_tokens", "INTEGER NOT NULL DEFAULT 0");
+    this.ensureColumn("tasks", "total_tokens", "INTEGER NOT NULL DEFAULT 0");
     this.ensureColumn("proposals", "repo_path", "TEXT NOT NULL DEFAULT ''");
   }
 
@@ -208,10 +216,10 @@ export class OrchestratorDb {
           id, type, state, goal, instructions, repo_path, base_commit, task_ref, head_commit,
           file_scope_json, priority, urgent, parent_task_id, proposal_id, worker_pid, worktree_path,
           session_id, session_mode, session_state, resume_parent_session_id, last_checkpoint_at, last_seen_pid,
-          recovery_status, refresh_count, canon_versions_seen_json, objection_state, required_verification_json,
+          recovery_status, input_tokens, cached_input_tokens, output_tokens, total_tokens, refresh_count, canon_versions_seen_json, objection_state, required_verification_json,
           context_data_json, output_json, created_at, updated_at, terminal_reason
         ) VALUES (
-          ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+          ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
         )
       `)
       .run(
@@ -238,6 +246,10 @@ export class OrchestratorDb {
         task.lastCheckpointAt,
         task.lastSeenPid,
         task.recoveryStatus,
+        task.inputTokens,
+        task.cachedInputTokens,
+        task.outputTokens,
+        task.totalTokens,
         task.refreshCount,
         json(task.canonVersionsSeen),
         task.objectionState,
@@ -257,7 +269,7 @@ export class OrchestratorDb {
           type = ?, state = ?, goal = ?, instructions = ?, repo_path = ?, base_commit = ?, task_ref = ?, head_commit = ?,
           file_scope_json = ?, priority = ?, urgent = ?, parent_task_id = ?, proposal_id = ?, worker_pid = ?, worktree_path = ?,
           session_id = ?, session_mode = ?, session_state = ?, resume_parent_session_id = ?, last_checkpoint_at = ?, last_seen_pid = ?,
-          recovery_status = ?, refresh_count = ?, canon_versions_seen_json = ?, objection_state = ?, required_verification_json = ?,
+          recovery_status = ?, input_tokens = ?, cached_input_tokens = ?, output_tokens = ?, total_tokens = ?, refresh_count = ?, canon_versions_seen_json = ?, objection_state = ?, required_verification_json = ?,
           context_data_json = ?, output_json = ?, updated_at = ?, terminal_reason = ?
         WHERE id = ?
       `)
@@ -284,6 +296,10 @@ export class OrchestratorDb {
         task.lastCheckpointAt,
         task.lastSeenPid,
         task.recoveryStatus,
+        task.inputTokens,
+        task.cachedInputTokens,
+        task.outputTokens,
+        task.totalTokens,
         task.refreshCount,
         json(task.canonVersionsSeen),
         task.objectionState,
@@ -645,6 +661,10 @@ export class OrchestratorDb {
       lastCheckpointAt: row.last_checkpoint_at ? String(row.last_checkpoint_at) : null,
       lastSeenPid: row.last_seen_pid ? Number(row.last_seen_pid) : null,
       recoveryStatus: row.recovery_status as TaskRecord["recoveryStatus"],
+      inputTokens: Number(row.input_tokens),
+      cachedInputTokens: Number(row.cached_input_tokens),
+      outputTokens: Number(row.output_tokens),
+      totalTokens: Number(row.total_tokens),
       refreshCount: Number(row.refresh_count),
       canonVersionsSeen: parseJson(String(row.canon_versions_seen_json), {}),
       objectionState: row.objection_state as TaskRecord["objectionState"],
