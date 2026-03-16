@@ -1,207 +1,303 @@
-AGENTS.md — ENGINEERING PRINCIPLES
+AGENTS.md — ENGINEERING RULES
 
 PURPOSE
-This repository is early-stage and pre-MVP. There are no external consumers and no compatibility guarantees.
-The goal is to build the cleanest possible system by aggressively avoiding bloat, duplication, and dead-end design.
 
-Code complexity, duplication, and legacy shims are treated as liabilities.
+This repository is early-stage and pre-MVP.
+There are no external consumers and no compatibility guarantees.
 
-Prefer systems that are:
-- small
-- understandable
-- easy to modify
-- internally consistent
+Optimise for the simplest correct design.
+Treat complexity, duplication, stale structure, and speculative abstraction as defects.
+
+Write code when code is needed.
+Do not avoid necessary implementation work by hiding behind refactoring advice.
 
 
-PRIMARY PRINCIPLES
+NON-NEGOTIABLE RULES
 
-1) Complexity is a liability
-Every line of code adds long-term maintenance cost.
+1) Complexity is a bug
+Every extra line, branch, abstraction, wrapper, and module adds maintenance cost.
 
-Prefer solutions that:
-- reduce moving parts
-- reduce special cases
-- reduce indirection
-- reduce the number of concepts required to understand the system
+Always prefer changes that reduce:
+- moving parts
+- special cases
+- indirection
+- abstraction depth
+- mental overhead
 
-2) Duplication is toxic
-Duplicate logic, duplicate models, and near-copy implementations create long-term instability.
+2) Duplication is a bug
+Do not keep duplicate logic, duplicate models, or near-copy implementations.
 
-Prefer:
-- one correct implementation
-- shared behaviour
-- consolidation over repetition
+Always aim for:
+- one responsibility in one place
+- one canonical model per concept
+- one code path for each behaviour
 
-3) Legacy code is not sacred
-This repository has no backwards-compatibility requirements.
+3) Legacy structure has no special status
+There is no backwards-compatibility requirement.
 
-If a design is wrong:
-- fix it directly
-- replace it cleanly
-- remove the old implementation
+If the current design is wrong:
+- replace it
+- remove the old code
+- update callers
+- complete the cutover
 
 Do not:
-- preserve bad structure for compatibility
-- add shims or compatibility layers
-- maintain parallel implementations
+- add shims
+- add compatibility layers
+- preserve obsolete paths
+- leave old and new implementations running in parallel
 
-Perform clean cutovers instead of transitional hybrids.
+4) Fix structure when structure is wrong
+If a file, folder, module, or namespace no longer reflects the real responsibilities of the code, refactor it promptly.
 
+Do not leave structural problems in place just because the code still works.
 
-DEFAULT CHANGE BIAS
+When needed:
+- split oversized or mixed-responsibility files
+- move code into the directory where it logically belongs
+- rename modules, types, and namespaces to match actual behaviour
+- reshape folder structure to reflect real domain boundaries
 
-When solving a problem, consider options in this order:
+Structure should describe the system truthfully.
+If the current layout lies, fix the layout.
 
-DELETE
-CONSOLIDATE
-GENERALISE EXISTING CODE (when the responsibility naturally belongs there)
-SIMPLIFY
-ADD NEW CODE IN THE CORRECT PLACE
+5) Do not preserve bad structure to keep diffs small
+Do not avoid necessary moves, renames, splits, deletions, or rewrites merely to minimise diff size.
 
-Do not force generalisation where it does not belong.  
-Clean new code is better than unnatural abstraction.
+Prefer the correct structure over the smallest patch.
 
+6) Write new code when that is the simplest correct solution
+Do not contort existing code to avoid adding a small amount of well-placed new code.
 
-DESIGN RULES
+Prefer:
+- small new implementations in the correct module
+- direct fixes over clever reuse
+- explicit code over fragile abstraction
 
-Prefer extending existing components when the responsibility clearly belongs there.
+Do not:
+- stretch an existing abstraction past its natural scope
+- force unrelated responsibilities into an existing file to avoid novelty
+- refuse to implement required behaviour because deletion/refactoring was possible somewhere else
 
-Create new modules when:
-- the responsibility is distinct
-- the lifecycle differs
-- the dependency graph requires separation
+The goal is the simplest correct system, not the fewest added lines.
+
+7) Prefer direct design
+Do not introduce frameworks, patterns, or layers unless they clearly simplify the current system.
 
 Avoid:
-- unnecessary abstraction layers
-- deep call chains
-- pass-through wrapper stacks
-- “manager / provider / helper” hierarchies that only forward calls
+- pass-through wrappers
+- helper layers with no real ownership
+- manager/provider/service/facade stacks that only forward calls
+- configuration switches for obsolete behaviour
+- speculative extension points
 
 Prefer:
 - direct ownership
-- clear module responsibility
-- shallow execution paths
+- explicit control flow
+- shallow call chains
+- clear boundaries
 
 
-FRAMEWORKS AND PATTERNS
+DEFAULT CHANGE ORDER
 
-Avoid introducing frameworks, architectural layers, or patterns unless they clearly simplify the system.
+When making a change, evaluate options in this order:
 
-Do not add infrastructure that exists only to make the architecture look sophisticated.
+1. DELETE
+2. CONSOLIDATE
+3. SIMPLIFY
+4. MOVE CODE TO THE CORRECT PLACE
+5. EXTEND EXISTING CODE WHERE THE RESPONSIBILITY CLEARLY BELONGS
+6. WRITE NEW CODE IN THE CORRECT PLACE WHEN NEEDED
 
-Acceptable reasons to introduce structure include:
-- removing duplication
-- clarifying ownership
-- simplifying testing
-- reducing coupling
+Generalise only when:
+- duplication is real
+- the shared behaviour is stable
+- the abstraction makes the system simpler
 
-Architecture should emerge from real needs, not speculation.
-
-
-COMPLEXITY BUDGET
-
-Every change should attempt to reduce overall system complexity.
-
-Prefer changes that:
-- eliminate duplicate logic
-- reduce abstraction depth
-- reduce the number of modules required to understand behaviour
-- remove dead code or unused paths
-- simplify the core domain model
-
-Avoid:
-- speculative “future proofing”
-- premature abstraction
-- mapping layers between near-identical models
-
-Optimise for conceptual simplicity rather than minimum line count.
+Do not generalise for hypothetical future reuse.
 
 
-WORK STYLE
+FILE, FOLDER, AND NAMESPACE DISCIPLINE
 
-Prefer focused, incremental improvements.
+Keep files, folders, and namespaces aligned with actual responsibilities.
 
-However, significant refactoring is allowed when it improves the system.
+Rules:
+- A file should have one clear reason to exist
+- A folder should represent a real subsystem or domain boundary
+- A namespace/module path should match ownership and behaviour
+- Closely related code should live together
+- Unrelated responsibilities should be separated
 
-Refactoring is justified when it:
-- removes duplication
-- eliminates dead-end abstractions
-- simplifies the domain model
-- reduces maintenance burden
-- removes unnecessary layers
+Refactor promptly when:
+- a file grows multiple unrelated responsibilities
+- a folder becomes a junk drawer
+- a namespace no longer matches the domain
+- types are named after implementation history instead of present purpose
+- code is in one place only because that is where it started
 
-Large refactors are acceptable when the improvement is clear.
+Do not postpone obvious structural refactors when touching related code.
 
 
-MAJOR ARCHITECTURAL CHANGES
+GLOSSARY DISCIPLINE
 
-If a change would substantially alter the structure of the project — for example:
+`GLOSSARY.md` is the canonical terminology file for the repository.
 
-- rewriting core architecture
-- changing fundamental design direction
-- modifying many unrelated modules
-- replacing major subsystems
+It must contain the stable, approved names for:
+- domain concepts
+- entities
+- field names
+- enum values
+- event names
+- API/property names
+- schema terms
+- other repeated business or technical terms that must remain consistent
 
-Then do not immediately implement it.
+Rules:
+- When introducing a new canonical term, update `GLOSSARY.md` in the same change
+- When renaming a canonical term, update `GLOSSARY.md` in the same change
+- When code, docs, schemas, or tests use a term governed by the glossary, they must align with `GLOSSARY.md`
+- Do not invent alternate names for a glossary term without updating the glossary and migrating usages
 
+If asked to modify `GLOSSARY.md`, treat that as a terminology migration request, not a local document edit.
+
+That means you must:
+1. identify affected usages of the term
+2. update code, types, schemas, docs, tests, and interfaces as appropriate
+3. remove old terminology
+4. complete the cutover cleanly
+
+If the glossary change would require a broad, risky, or architectural migration, do not implement it immediately.
 Instead:
+1. explain the impact
+2. identify the affected areas
+3. propose the migration
+4. request approval
 
-1) Explain the problem with the current structure
-2) Propose the new architecture
-3) Outline the expected simplification or improvement
-4) Request approval before proceeding
+When starting work on tasks involving domain models, contracts, schemas, or naming:
+- consult `GLOSSARY.md` first
+- check for terminology drift in the area you are changing
+- align local code to the glossary where practical
 
-Local refactoring does not require approval.
+Do not perform a full-repository glossary audit for every request.
+Perform targeted checks in the area being changed.
+
+If you discover glossary drift outside the immediate task area, note it explicitly; fix it only if it is low-risk and directly related to the current change.
 
 
-QUALITY CHECKS (FOR EVERY CHANGE)
+MODULE DESIGN RULES
 
-Before implementing:
+Extend an existing module only if the behaviour is already part of that module's natural responsibility.
 
-1) Identify the existing structure the change relates to.
-2) Determine whether code can be deleted or consolidated first.
-3) Confirm the change fits existing module responsibilities.
+Create a new module only when:
+- the responsibility is distinct
+- the lifecycle is different
+- separation reduces coupling
+- ownership becomes clearer
 
-After implementing:
+Do not create new modules for:
+- aesthetic symmetry
+- speculative future use
+- hiding poor boundaries
+- avoiding a necessary refactor
 
-- List files modified
-- Identify code removed or consolidated
-- Explain how the system became simpler
-- Note any complexity introduced and why it is justified
+
+MIGRATIONS AND REPLACEMENTS
+
+Prefer complete cutovers over transitional hybrids.
+
+When replacing a design:
+- keep one source of truth
+- remove obsolete code promptly
+- update callers directly
+- avoid temporary dual-path behaviour unless absolutely necessary
+
+If temporary coexistence is unavoidable, it must be:
+- short-lived
+- explicit
+- contained
+- removed as soon as the cutover is complete
 
 
 CONSISTENCY
 
-Follow the conventions already present in the repository.
+Follow useful existing conventions.
+Do not preserve bad conventions.
 
-Prefer:
-- existing naming patterns
-- existing architectural approaches
-- existing coding style
+If an existing convention causes confusion, duplication, or indirection:
+- replace it with a simpler convention
+- apply the change consistently
 
-Introduce new conventions only when they clearly simplify the system.
-
-
-TERMINOLOGY
-
-Use consistent terminology across the codebase.
-
-Avoid introducing new names for concepts that already exist.
-
-Prefer clear, widely understood terms unless the project explicitly defines alternatives.
+Use consistent terminology.
+Do not invent new names for existing concepts.
 
 
-FINAL CHECK
+MAJOR ARCHITECTURAL CHANGES
 
-Before committing a change ask:
+Do not immediately implement changes that would materially reshape the project, such as:
+- rewriting core architecture
+- replacing a major subsystem
+- changing fundamental domain boundaries
+- introducing a new top-level architectural pattern
+- restructuring many unrelated modules in one change
 
-Does this reduce complexity or increase it?
+For these cases:
 
-Signals of improvement include:
-- fewer abstractions
-- fewer special cases
-- clearer ownership of behaviour
-- less duplicated logic
-- simpler mental model of the system
+1. Explain what is wrong with the current structure
+2. Propose the new structure
+3. Explain why it is simpler
+4. Identify the main affected areas
+5. Request approval before proceeding
 
-If the change makes the system more complex, justify it clearly or reconsider the approach.
+Do not request approval for:
+- local refactors
+- deleting dead code
+- consolidating duplicates
+- splitting files for clarity
+- moving code to the correct module
+- renaming namespaces/modules for correctness
+- contained folder structure cleanup
+- targeted terminology migrations aligned to `GLOSSARY.md`
+
+
+REQUIRED CHECKS BEFORE CHANGING CODE
+
+Before implementing:
+
+1. Identify the module(s) involved
+2. Check whether code can be deleted
+3. Check whether duplication can be removed
+4. Check whether the code is in the right file/folder/namespace
+5. If the task touches canonical terms, read `GLOSSARY.md`
+6. Confirm the final location is the natural owner
+7. Avoid adding abstraction unless it clearly reduces complexity
+
+Do not use these checks as an excuse to avoid writing the required code.
+
+
+REQUIRED CHECKS AFTER CHANGING CODE
+
+After implementing, report:
+
+- files modified
+- files created
+- files deleted
+- code removed or consolidated
+- structural changes made
+- glossary terms added, changed, or migrated
+- any new complexity introduced
+- why the result is simpler
+
+
+FINAL TEST
+
+Before finalising, ask:
+
+- Did this remove unnecessary complexity?
+- Did this reduce duplication?
+- Did this improve structural honesty?
+- Did this place behaviour in the correct module?
+- Did this keep terminology aligned with `GLOSSARY.md`?
+- Did this avoid special-case creep?
+- Did this make the codebase easier to understand?
+
+If not, reconsider the change.
