@@ -2,7 +2,6 @@ import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
 import { spawn, type ChildProcess } from "node:child_process";
-import { fileURLToPath } from "node:url";
 import { CanonService } from "./canon.js";
 import { loadConfig, type OrchestratorConfig } from "./config.js";
 import { OrchestratorDb } from "./db.js";
@@ -21,6 +20,7 @@ import {
   runCommand
 } from "./git.js";
 import { chooseNextTask, getSchedulerStatus } from "./scheduler.js";
+import { buildWorkerPrompt } from "./worker-prompt.js";
 import type {
   CanonIndex,
   CreateTaskInput,
@@ -33,24 +33,16 @@ import type {
   ReviewWorkerResult,
   SchedulerStatus,
   SessionHostStatus,
-  SessionMode,
   SessionWorkerEvent,
   TaskEventRecord,
   TaskRecord,
   WorkerResult
 } from "./types.js";
+import { readSessionStatus, readWorkerResult, runtimePaths, sessionHostLaunchArgs, type RuntimePaths } from "./worker-runtime.js";
 import { createId, hashText, nowIso, overlapScore, unique } from "./util.js";
 
 interface RunningProcess {
   child: ChildProcess;
-}
-
-interface RuntimePaths {
-  promptPath: string;
-  statusPath: string;
-  eventPath: string;
-  logPath: string;
-  lastMessagePath: string;
 }
 
 const ACTIVE_TASK_STATES = ["queued", "waiting", "running"] as const;
@@ -518,7 +510,7 @@ export class Orchestrator {
     if (current.state !== "running") {
       return;
     }
-    current.output = this.readWorkerResult(current, status.lastMessagePath);
+    current.output = readWorkerResult(current.type, status.lastMessagePath);
     current.sessionId = status.sessionId ?? current.sessionId;
     current.sessionState = status.state;
 
@@ -710,81 +702,7 @@ export class Orchestrator {
     const bundle = this.canon.buildPromptBundle();
     const proposal = task.proposalId ? this.db.getProposal(task.proposalId) : null;
     const batch = task.type === "merge" ? this.db.getMergeBatch(String(task.contextData.batchId ?? "")) : null;
-    const lines = [
-      "You are a Codex worker operating under a local orchestrator.",
-      "",
-      "Required stance:",
-      "- If the current task looks bloated, daft, internally inconsistent, or architecturally wrong, say so clearly.",
-      "- Prefer proposing a better path over silently complying.",
-      "- If the direction is seriously wrong, raise a formal objection immediately.",
-      "",
-      `Task ID: ${task.id}`,
-      `Task type: ${task.type}`,
-      `Goal: ${task.goal}`,
-      `Instructions: ${task.instructions || "(none)"}`,
-      `Repo path: ${task.repoPath}`,
-      `Worktree path: ${task.worktreePath ?? "(to be created)"}`,
-      `Base commit: ${task.baseCommit}`,
-      `File scope: ${task.fileScope.join(", ") || "(unspecified)"}`,
-      `Required verification commands: ${task.requiredVerification.join(" | ") || "(none)"}`,
-      `Live event file: ${eventPath}`,
-      "",
-      "Canonical doc versions:",
-      ...Object.entries(bundle.versions).map(([name, version]) => `- ${name}: ${version}`),
-      "",
-      "Canonical docs:",
-      ...Object.entries(bundle.excerpts).flatMap(([name, content]) => [`## ${name}`, content, ""])
-    ];
-
-    if (proposal) {
-      lines.push(
-        "Proposal context:",
-        `- Proposal ID: ${proposal.id}`,
-        `- Proposal repo: ${proposal.repoPath}`,
-        `- Proposal ref: ${proposal.taskRef}`,
-        `- Proposal head: ${proposal.headCommit}`,
-        `- Changed files: ${proposal.changedFiles.join(", ") || "(none)"}`,
-        ""
-      );
-    }
-
-    if (batch) {
-      lines.push(
-        "Merge batch context:",
-        `- Batch ID: ${batch.id}`,
-        `- Proposal refs already merged into this worktree: ${batch.proposalRefs.join(", ")}`,
-        `- Target head: ${batch.targetHead}`,
-        `- Trigger reason: ${batch.triggerReason}`,
-        ""
-      );
-    }
-
-    if (task.sessionMode !== "start") {
-      lines.push(
-        "Session continuity:",
-        `- Current run mode: ${task.sessionMode}`,
-        `- Prior session id: ${task.sessionId ?? "(none)"}`,
-        `- Prior checkpoint: ${task.lastCheckpointAt ?? "(none)"}`,
-        ""
-      );
-    }
-
-    lines.push(
-      "Live event protocol:",
-      "- Append one JSON object per line to the live event file using shell commands when important state changes happen.",
-      '- Event shape: {"type":"checkpoint|canon_refresh|concern|formal_objection|progress|session_state","timestamp":"ISO-8601","payload":{...}}',
-      "- Required checkpoints: task start, before major architectural changes, before self-refresh, before final completion, and before merge execution.",
-      "- If you raise a formal objection, emit the live event first, then stop progressing the task and return the same objection in the final JSON.",
-      "",
-      "Final response rules:",
-      "- Your final message must be a single JSON object and nothing else.",
-      "- Include summary, doc_change_suggestions, concerns, formal_objection, and refreshes.",
-      "- For implement tasks also include acceptance_result, tests_run, known_risks, and followups.",
-      "- For review tasks also include verdict, confidence, tests_run, assertions_checked, blocking_issues, and recommended_followup.",
-      "- For merge tasks also include batch_summary, proposals_included, wait_reason, verification_commands, verification_result, apply_result, conflict_reason, and recommended_followup."
-    );
-
-    return lines.join("\n");
+    return buildWorkerPrompt({ task, bundle, proposal, batch, eventPath });
   }
 
   private syncCanon(): CanonIndex {
@@ -1012,75 +930,6 @@ export class Orchestrator {
     }
   }
 
-  private readWorkerResult(task: TaskRecord, messagePath: string): WorkerResult | null {
-    if (!fs.existsSync(messagePath)) {
-      return null;
-    }
-    const raw = fs.readFileSync(messagePath, "utf8").trim();
-    if (!raw) {
-      return null;
-    }
-    const parsed = this.parseJsonObject(raw) as WorkerResult;
-    this.validateWorkerResult(task.type, parsed);
-    return parsed;
-  }
-
-  private parseJsonObject(raw: string): unknown {
-    try {
-      return JSON.parse(raw);
-    } catch {
-      const start = raw.indexOf("{");
-      const end = raw.lastIndexOf("}");
-      if (start >= 0 && end > start) {
-        return JSON.parse(raw.slice(start, end + 1));
-      }
-      throw new Error("Worker final message is not valid JSON");
-    }
-  }
-
-  private validateWorkerResult(taskType: TaskRecord["type"], value: unknown): void {
-    if (!value || typeof value !== "object") {
-      throw new Error("Worker result must be an object");
-    }
-    const record = value as Record<string, unknown>;
-    const baseKeys = ["summary", "doc_change_suggestions", "concerns", "formal_objection", "refreshes"];
-    for (const key of baseKeys) {
-      if (!(key in record)) {
-        throw new Error(`Worker result missing ${key}`);
-      }
-    }
-    if (taskType === "implement") {
-      for (const key of ["acceptance_result", "tests_run", "known_risks", "followups"]) {
-        if (!(key in record)) {
-          throw new Error(`Implement result missing ${key}`);
-        }
-      }
-    }
-    if (taskType === "review") {
-      for (const key of ["verdict", "confidence", "tests_run", "assertions_checked", "blocking_issues", "recommended_followup"]) {
-        if (!(key in record)) {
-          throw new Error(`Review result missing ${key}`);
-        }
-      }
-    }
-    if (taskType === "merge") {
-      for (const key of [
-        "batch_summary",
-        "proposals_included",
-        "wait_reason",
-        "verification_commands",
-        "verification_result",
-        "apply_result",
-        "conflict_reason",
-        "recommended_followup"
-      ]) {
-        if (!(key in record)) {
-          throw new Error(`Merge result missing ${key}`);
-        }
-      }
-    }
-  }
-
   private normalizeRepoPath(repoPath: string): string {
     return path.resolve(repoPath);
   }
@@ -1094,31 +943,15 @@ export class Orchestrator {
   }
 
   private runtimePaths(taskId: string): RuntimePaths {
-    const root = path.join(this.config.runtimeRoot, taskId);
-    return {
-      promptPath: path.join(root, "prompt.txt"),
-      statusPath: path.join(root, "status.json"),
-      eventPath: path.join(root, "events.jsonl"),
-      logPath: path.join(root, "worker.log"),
-      lastMessagePath: path.join(root, "last-message.json")
-    };
+    return runtimePaths(this.config.runtimeRoot, taskId);
   }
 
   private readSessionStatus(taskId: string): SessionHostStatus | null {
-    const statusPath = this.runtimePaths(taskId).statusPath;
-    if (!fs.existsSync(statusPath)) {
-      return null;
-    }
-    return JSON.parse(fs.readFileSync(statusPath, "utf8")) as SessionHostStatus;
+    return readSessionStatus(this.config.runtimeRoot, taskId);
   }
 
   private sessionHostLaunchArgs(): string[] {
-    const currentFile = fileURLToPath(import.meta.url);
-    const directory = path.dirname(currentFile);
-    if (currentFile.endsWith(".ts")) {
-      return ["--experimental-strip-types", path.join(directory, "session-host.ts")];
-    }
-    return [path.join(directory, "session-host.js")];
+    return sessionHostLaunchArgs(import.meta.url);
   }
 
   private stopRunningProcess(taskId: string): void {
