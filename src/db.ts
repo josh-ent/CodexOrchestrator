@@ -3,10 +3,8 @@ import fs from "node:fs";
 import path from "node:path";
 import type {
   AutonomyStateRecord,
-  BudgetPolicy,
   CanonVersionRecord,
   DecisionPointRecord,
-  ExecutionPolicy,
   ExecutionTrancheRecord,
   IntakeRecord,
   InstructionBundleRecord,
@@ -21,24 +19,24 @@ import type {
   TaskEventRecord,
   TaskRecord
 } from "./types.js";
-import { json, nowIso, parseJson } from "./util.js";
-
-function defaultBudgetPolicy(): BudgetPolicy {
-  return {
-    planBudgetTokens: null,
-    taskBudgetTokens: null,
-    softWarningRatio: 0.8
-  };
-}
-
-function defaultExecutionPolicy(): ExecutionPolicy {
-  return {
-    allowMergeApply: true,
-    allowExternalTools: true,
-    allowNetwork: true,
-    repoScope: []
-  };
-}
+import {
+  mapAutonomyState,
+  mapDecisionPoint,
+  mapExecutionTranche,
+  mapInstructionBundle,
+  mapIntake,
+  mapMergeBatch,
+  mapObjection,
+  mapPlan,
+  mapPlanRevision,
+  mapProposal,
+  mapRepoLock,
+  mapReviewReport,
+  mapTask,
+  mapTaskEvent
+} from "./db-mappers.js";
+import { SCHEMA_SQL } from "./db-schema.js";
+import { json, nowIso } from "./util.js";
 
 export class OrchestratorDb {
   readonly db: DatabaseSync;
@@ -52,243 +50,7 @@ export class OrchestratorDb {
   }
 
   migrate(): void {
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS tasks (
-        id TEXT PRIMARY KEY,
-        type TEXT NOT NULL,
-        state TEXT NOT NULL,
-        goal TEXT NOT NULL,
-        instructions TEXT NOT NULL,
-        repo_path TEXT NOT NULL,
-        base_commit TEXT NOT NULL,
-        task_ref TEXT,
-        head_commit TEXT,
-        file_scope_json TEXT NOT NULL,
-        priority INTEGER NOT NULL,
-        urgent INTEGER NOT NULL DEFAULT 0,
-        parent_task_id TEXT,
-        proposal_id TEXT,
-        plan_id TEXT,
-        plan_revision_id TEXT,
-        tranche_id TEXT,
-        worker_pid INTEGER,
-        worktree_path TEXT,
-        session_id TEXT,
-        session_mode TEXT NOT NULL DEFAULT 'start',
-        session_state TEXT NOT NULL DEFAULT 'idle',
-        resume_parent_session_id TEXT,
-        last_checkpoint_at TEXT,
-        last_seen_pid INTEGER,
-        recovery_status TEXT NOT NULL DEFAULT 'none',
-        input_tokens INTEGER NOT NULL DEFAULT 0,
-        cached_input_tokens INTEGER NOT NULL DEFAULT 0,
-        output_tokens INTEGER NOT NULL DEFAULT 0,
-        total_tokens INTEGER NOT NULL DEFAULT 0,
-        refresh_count INTEGER NOT NULL DEFAULT 0,
-        canon_versions_seen_json TEXT NOT NULL,
-        objection_state TEXT NOT NULL DEFAULT 'none',
-        instruction_bundle_id TEXT,
-        blocking_decision_ids_json TEXT NOT NULL,
-        required_verification_json TEXT NOT NULL,
-        context_data_json TEXT NOT NULL,
-        output_json TEXT,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL,
-        terminal_reason TEXT
-      );
-
-      CREATE TABLE IF NOT EXISTS proposals (
-        id TEXT PRIMARY KEY,
-        source_task_id TEXT NOT NULL,
-        plan_id TEXT,
-        plan_revision_id TEXT,
-        tranche_id TEXT,
-        repo_path TEXT NOT NULL DEFAULT '',
-        task_ref TEXT NOT NULL,
-        head_commit TEXT NOT NULL,
-        base_commit TEXT NOT NULL,
-        changed_files_json TEXT NOT NULL,
-        summary TEXT NOT NULL,
-        state TEXT NOT NULL,
-        approval_status TEXT NOT NULL,
-        priority_override INTEGER NOT NULL DEFAULT 0,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS review_reports (
-        id TEXT PRIMARY KEY,
-        proposal_id TEXT NOT NULL,
-        task_id TEXT NOT NULL,
-        verdict TEXT NOT NULL,
-        confidence TEXT NOT NULL,
-        tests_run_json TEXT NOT NULL,
-        assertions_checked_json TEXT NOT NULL,
-        blocking_issues_json TEXT NOT NULL,
-        recommended_followup_json TEXT NOT NULL,
-        created_at TEXT NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS merge_batches (
-        id TEXT PRIMARY KEY,
-        repo_path TEXT NOT NULL,
-        proposal_ids_json TEXT NOT NULL,
-        proposal_refs_json TEXT NOT NULL,
-        target_head TEXT NOT NULL,
-        overlap_key TEXT NOT NULL,
-        state TEXT NOT NULL,
-        wait_started_at TEXT NOT NULL,
-        wait_until TEXT NOT NULL,
-        trigger_reason TEXT NOT NULL,
-        verification_result_json TEXT NOT NULL,
-        applied_commit TEXT,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS objections (
-        id TEXT PRIMARY KEY,
-        task_id TEXT NOT NULL,
-        agent_role TEXT NOT NULL,
-        level TEXT NOT NULL,
-        summary TEXT NOT NULL,
-        rationale TEXT NOT NULL,
-        why_current_direction_is_wrong TEXT NOT NULL,
-        proposed_alternative TEXT NOT NULL,
-        affected_scope_json TEXT NOT NULL,
-        related_refs_json TEXT NOT NULL,
-        timestamp TEXT NOT NULL,
-        status TEXT NOT NULL,
-        manager_disposition TEXT,
-        disposition_at TEXT
-      );
-
-      CREATE TABLE IF NOT EXISTS task_events (
-        id TEXT PRIMARY KEY,
-        task_id TEXT NOT NULL,
-        kind TEXT NOT NULL,
-        details_json TEXT NOT NULL,
-        created_at TEXT NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS leases (
-        scope_key TEXT PRIMARY KEY,
-        mode TEXT NOT NULL,
-        holder_id TEXT NOT NULL,
-        expires_at TEXT NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS canon_versions (
-        name TEXT PRIMARY KEY,
-        hash TEXT NOT NULL,
-        version TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS repo_locks (
-        repo_path TEXT PRIMARY KEY,
-        holder_task_id TEXT NOT NULL,
-        lock_file_path TEXT NOT NULL,
-        acquired_at TEXT NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS intakes (
-        id TEXT PRIMARY KEY,
-        repo_path TEXT NOT NULL,
-        brief TEXT NOT NULL,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS plans (
-        id TEXT PRIMARY KEY,
-        intake_id TEXT NOT NULL,
-        repo_path TEXT NOT NULL,
-        goal TEXT NOT NULL,
-        state TEXT NOT NULL,
-        current_revision_id TEXT,
-        approved_revision_id TEXT,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS plan_revisions (
-        id TEXT PRIMARY KEY,
-        plan_id TEXT NOT NULL,
-        revision_number INTEGER NOT NULL,
-        summary TEXT NOT NULL,
-        goal TEXT NOT NULL,
-        success_criteria_json TEXT NOT NULL,
-        scope_boundaries_json TEXT NOT NULL,
-        assumptions_json TEXT NOT NULL,
-        architecture_direction TEXT NOT NULL,
-        risks_json TEXT NOT NULL,
-        acceptance_checks_json TEXT NOT NULL,
-        budget_policy_json TEXT NOT NULL,
-        execution_policy_json TEXT NOT NULL,
-        created_at TEXT NOT NULL,
-        approved_at TEXT
-      );
-
-      CREATE TABLE IF NOT EXISTS decision_points (
-        id TEXT PRIMARY KEY,
-        plan_id TEXT NOT NULL,
-        plan_revision_id TEXT,
-        related_task_id TEXT,
-        related_tranche_id TEXT,
-        question TEXT NOT NULL,
-        rationale TEXT NOT NULL,
-        recommendation TEXT NOT NULL,
-        alternatives_json TEXT NOT NULL,
-        affected_scope_json TEXT NOT NULL,
-        blocking INTEGER NOT NULL DEFAULT 0,
-        status TEXT NOT NULL,
-        disposition TEXT,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS execution_tranches (
-        id TEXT PRIMARY KEY,
-        plan_id TEXT NOT NULL,
-        plan_revision_id TEXT NOT NULL,
-        position INTEGER NOT NULL DEFAULT 0,
-        repo_path TEXT NOT NULL,
-        title TEXT NOT NULL,
-        goal TEXT NOT NULL,
-        instructions TEXT NOT NULL,
-        file_scope_json TEXT NOT NULL,
-        required_verification_json TEXT NOT NULL,
-        priority INTEGER NOT NULL,
-        urgent INTEGER NOT NULL DEFAULT 0,
-        state TEXT NOT NULL,
-        task_id TEXT,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS instruction_bundles (
-        id TEXT PRIMARY KEY,
-        role TEXT NOT NULL,
-        repo_path TEXT NOT NULL,
-        task_id TEXT,
-        plan_id TEXT,
-        plan_revision_id TEXT,
-        sections_json TEXT NOT NULL,
-        created_at TEXT NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS autonomy_state (
-        id TEXT PRIMARY KEY,
-        mode TEXT NOT NULL,
-        status TEXT NOT NULL,
-        plan_id TEXT,
-        plan_revision_id TEXT,
-        paused_reason TEXT,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL
-      );
-    `);
+    this.db.exec(SCHEMA_SQL);
 
     this.ensureColumn("tasks", "plan_id", "TEXT");
     this.ensureColumn("tasks", "plan_revision_id", "TEXT");
@@ -473,12 +235,12 @@ export class OrchestratorDb {
 
   getTask(taskId: string): TaskRecord | null {
     const row = this.db.prepare("SELECT * FROM tasks WHERE id = ?").get(taskId) as Record<string, unknown> | undefined;
-    return row ? this.mapTask(row) : null;
+    return row ? mapTask(row) : null;
   }
 
   listTasks(): TaskRecord[] {
     const rows = this.db.prepare("SELECT * FROM tasks ORDER BY created_at DESC").all() as Array<Record<string, unknown>>;
-    return rows.map((row) => this.mapTask(row));
+    return rows.map(mapTask);
   }
 
   listTasksByStates(states: string[]): TaskRecord[] {
@@ -489,7 +251,7 @@ export class OrchestratorDb {
     const rows = this.db.prepare(`SELECT * FROM tasks WHERE state IN (${placeholders}) ORDER BY priority DESC, created_at ASC`).all(...states) as Array<
       Record<string, unknown>
     >;
-    return rows.map((row) => this.mapTask(row));
+    return rows.map(mapTask);
   }
 
   insertProposal(proposal: ProposalRecord): void {
@@ -549,19 +311,19 @@ export class OrchestratorDb {
 
   getProposal(proposalId: string): ProposalRecord | null {
     const row = this.db.prepare("SELECT * FROM proposals WHERE id = ?").get(proposalId) as Record<string, unknown> | undefined;
-    return row ? this.mapProposal(row) : null;
+    return row ? mapProposal(row) : null;
   }
 
   listProposals(): ProposalRecord[] {
     const rows = this.db.prepare("SELECT * FROM proposals ORDER BY created_at DESC").all() as Array<Record<string, unknown>>;
-    return rows.map((row) => this.mapProposal(row));
+    return rows.map(mapProposal);
   }
 
   listApprovedProposals(): ProposalRecord[] {
     const rows = this.db
       .prepare("SELECT * FROM proposals WHERE approval_status = 'approved' AND state IN ('approved', 'merge_waiting') ORDER BY created_at ASC")
       .all() as Array<Record<string, unknown>>;
-    return rows.map((row) => this.mapProposal(row));
+    return rows.map(mapProposal);
   }
 
   insertReviewReport(report: ReviewReportRecord): void {
@@ -590,7 +352,7 @@ export class OrchestratorDb {
     const rows = proposalId
       ? (this.db.prepare("SELECT * FROM review_reports WHERE proposal_id = ? ORDER BY created_at DESC").all(proposalId) as Array<Record<string, unknown>>)
       : (this.db.prepare("SELECT * FROM review_reports ORDER BY created_at DESC").all() as Array<Record<string, unknown>>);
-    return rows.map((row) => this.mapReviewReport(row));
+    return rows.map(mapReviewReport);
   }
 
   insertMergeBatch(batch: MergeBatchRecord): void {
@@ -646,12 +408,12 @@ export class OrchestratorDb {
 
   listMergeBatches(): MergeBatchRecord[] {
     const rows = this.db.prepare("SELECT * FROM merge_batches ORDER BY created_at DESC").all() as Array<Record<string, unknown>>;
-    return rows.map((row) => this.mapMergeBatch(row));
+    return rows.map(mapMergeBatch);
   }
 
   getMergeBatch(batchId: string): MergeBatchRecord | null {
     const row = this.db.prepare("SELECT * FROM merge_batches WHERE id = ?").get(batchId) as Record<string, unknown> | undefined;
-    return row ? this.mapMergeBatch(row) : null;
+    return row ? mapMergeBatch(row) : null;
   }
 
   insertObjection(objection: ObjectionRecord): void {
@@ -708,12 +470,12 @@ export class OrchestratorDb {
 
   getObjection(objectionId: string): ObjectionRecord | null {
     const row = this.db.prepare("SELECT * FROM objections WHERE id = ?").get(objectionId) as Record<string, unknown> | undefined;
-    return row ? this.mapObjection(row) : null;
+    return row ? mapObjection(row) : null;
   }
 
   listObjections(): ObjectionRecord[] {
     const rows = this.db.prepare("SELECT * FROM objections ORDER BY timestamp DESC").all() as Array<Record<string, unknown>>;
-    return rows.map((row) => this.mapObjection(row));
+    return rows.map(mapObjection);
   }
 
   insertTaskEvent(event: TaskEventRecord): void {
@@ -730,7 +492,7 @@ export class OrchestratorDb {
     const rows = taskId
       ? (this.db.prepare("SELECT * FROM task_events WHERE task_id = ? ORDER BY created_at ASC").all(taskId) as Array<Record<string, unknown>>)
       : (this.db.prepare("SELECT * FROM task_events ORDER BY created_at ASC").all() as Array<Record<string, unknown>>);
-    return rows.map((row) => this.mapTaskEvent(row));
+    return rows.map(mapTaskEvent);
   }
 
   upsertLease(lease: LeaseRecord): void {
@@ -775,12 +537,12 @@ export class OrchestratorDb {
 
   getRepoLock(repoPath: string): RepoLockRecord | null {
     const row = this.db.prepare("SELECT * FROM repo_locks WHERE repo_path = ?").get(repoPath) as Record<string, unknown> | undefined;
-    return row ? this.mapRepoLock(row) : null;
+    return row ? mapRepoLock(row) : null;
   }
 
   listRepoLocks(): RepoLockRecord[] {
     const rows = this.db.prepare("SELECT * FROM repo_locks ORDER BY repo_path ASC").all() as Array<Record<string, unknown>>;
-    return rows.map((row) => this.mapRepoLock(row));
+    return rows.map(mapRepoLock);
   }
 
   releaseRepoLock(repoPath: string): void {
@@ -799,12 +561,12 @@ export class OrchestratorDb {
 
   getIntake(intakeId: string): IntakeRecord | null {
     const row = this.db.prepare("SELECT * FROM intakes WHERE id = ?").get(intakeId) as Record<string, unknown> | undefined;
-    return row ? this.mapIntake(row) : null;
+    return row ? mapIntake(row) : null;
   }
 
   listIntakes(): IntakeRecord[] {
     const rows = this.db.prepare("SELECT * FROM intakes ORDER BY created_at DESC").all() as Array<Record<string, unknown>>;
-    return rows.map((row) => this.mapIntake(row));
+    return rows.map(mapIntake);
   }
 
   insertPlan(plan: PlanRecord): void {
@@ -825,12 +587,12 @@ export class OrchestratorDb {
 
   getPlan(planId: string): PlanRecord | null {
     const row = this.db.prepare("SELECT * FROM plans WHERE id = ?").get(planId) as Record<string, unknown> | undefined;
-    return row ? this.mapPlan(row) : null;
+    return row ? mapPlan(row) : null;
   }
 
   listPlans(): PlanRecord[] {
     const rows = this.db.prepare("SELECT * FROM plans ORDER BY created_at DESC").all() as Array<Record<string, unknown>>;
-    return rows.map((row) => this.mapPlan(row));
+    return rows.map(mapPlan);
   }
 
   insertPlanRevision(revision: PlanRevisionRecord): void {
@@ -889,12 +651,12 @@ export class OrchestratorDb {
 
   getPlanRevision(planRevisionId: string): PlanRevisionRecord | null {
     const row = this.db.prepare("SELECT * FROM plan_revisions WHERE id = ?").get(planRevisionId) as Record<string, unknown> | undefined;
-    return row ? this.mapPlanRevision(row) : null;
+    return row ? mapPlanRevision(row) : null;
   }
 
   listPlanRevisions(planId: string): PlanRevisionRecord[] {
     const rows = this.db.prepare("SELECT * FROM plan_revisions WHERE plan_id = ? ORDER BY revision_number DESC").all(planId) as Array<Record<string, unknown>>;
-    return rows.map((row) => this.mapPlanRevision(row));
+    return rows.map(mapPlanRevision);
   }
 
   insertDecisionPoint(decision: DecisionPointRecord): void {
@@ -952,14 +714,14 @@ export class OrchestratorDb {
 
   getDecisionPoint(decisionPointId: string): DecisionPointRecord | null {
     const row = this.db.prepare("SELECT * FROM decision_points WHERE id = ?").get(decisionPointId) as Record<string, unknown> | undefined;
-    return row ? this.mapDecisionPoint(row) : null;
+    return row ? mapDecisionPoint(row) : null;
   }
 
   listDecisionPoints(planId?: string): DecisionPointRecord[] {
     const rows = planId
       ? (this.db.prepare("SELECT * FROM decision_points WHERE plan_id = ? ORDER BY created_at DESC").all(planId) as Array<Record<string, unknown>>)
       : (this.db.prepare("SELECT * FROM decision_points ORDER BY created_at DESC").all() as Array<Record<string, unknown>>);
-    return rows.map((row) => this.mapDecisionPoint(row));
+    return rows.map(mapDecisionPoint);
   }
 
   insertExecutionTranche(tranche: ExecutionTrancheRecord): void {
@@ -1019,7 +781,7 @@ export class OrchestratorDb {
 
   getExecutionTranche(trancheId: string): ExecutionTrancheRecord | null {
     const row = this.db.prepare("SELECT * FROM execution_tranches WHERE id = ?").get(trancheId) as Record<string, unknown> | undefined;
-    return row ? this.mapExecutionTranche(row) : null;
+    return row ? mapExecutionTranche(row) : null;
   }
 
   listExecutionTranches(planId?: string, planRevisionId?: string): ExecutionTrancheRecord[] {
@@ -1027,14 +789,14 @@ export class OrchestratorDb {
       const rows = this.db.prepare("SELECT * FROM execution_tranches WHERE plan_revision_id = ? ORDER BY position ASC, created_at ASC").all(planRevisionId) as Array<
         Record<string, unknown>
       >;
-      return rows.map((row) => this.mapExecutionTranche(row));
+      return rows.map(mapExecutionTranche);
     }
     if (planId) {
       const rows = this.db.prepare("SELECT * FROM execution_tranches WHERE plan_id = ? ORDER BY position ASC, created_at ASC").all(planId) as Array<Record<string, unknown>>;
-      return rows.map((row) => this.mapExecutionTranche(row));
+      return rows.map(mapExecutionTranche);
     }
     const rows = this.db.prepare("SELECT * FROM execution_tranches ORDER BY position ASC, created_at ASC").all() as Array<Record<string, unknown>>;
-    return rows.map((row) => this.mapExecutionTranche(row));
+    return rows.map(mapExecutionTranche);
   }
 
   insertInstructionBundle(bundle: InstructionBundleRecord): void {
@@ -1045,25 +807,25 @@ export class OrchestratorDb {
 
   getInstructionBundle(bundleId: string): InstructionBundleRecord | null {
     const row = this.db.prepare("SELECT * FROM instruction_bundles WHERE id = ?").get(bundleId) as Record<string, unknown> | undefined;
-    return row ? this.mapInstructionBundle(row) : null;
+    return row ? mapInstructionBundle(row) : null;
   }
 
   listInstructionBundles(taskId?: string, planId?: string): InstructionBundleRecord[] {
     if (taskId) {
       const rows = this.db.prepare("SELECT * FROM instruction_bundles WHERE task_id = ? ORDER BY created_at DESC").all(taskId) as Array<Record<string, unknown>>;
-      return rows.map((row) => this.mapInstructionBundle(row));
+      return rows.map(mapInstructionBundle);
     }
     if (planId) {
       const rows = this.db.prepare("SELECT * FROM instruction_bundles WHERE plan_id = ? ORDER BY created_at DESC").all(planId) as Array<Record<string, unknown>>;
-      return rows.map((row) => this.mapInstructionBundle(row));
+      return rows.map(mapInstructionBundle);
     }
     const rows = this.db.prepare("SELECT * FROM instruction_bundles ORDER BY created_at DESC").all() as Array<Record<string, unknown>>;
-    return rows.map((row) => this.mapInstructionBundle(row));
+    return rows.map(mapInstructionBundle);
   }
 
   getAutonomyState(): AutonomyStateRecord {
     const row = this.db.prepare("SELECT * FROM autonomy_state WHERE id = 'singleton'").get() as Record<string, unknown>;
-    return this.mapAutonomyState(row);
+    return mapAutonomyState(row);
   }
 
   upsertAutonomyState(state: AutonomyStateRecord): void {
@@ -1080,254 +842,5 @@ export class OrchestratorDb {
           updated_at = excluded.updated_at
       `)
       .run(state.mode, state.status, state.planId, state.planRevisionId, state.pausedReason, state.createdAt, state.updatedAt);
-  }
-
-  private mapTask(row: Record<string, unknown>): TaskRecord {
-    return {
-      id: String(row.id),
-      type: row.type as TaskRecord["type"],
-      state: row.state as TaskRecord["state"],
-      goal: String(row.goal),
-      instructions: String(row.instructions),
-      repoPath: String(row.repo_path),
-      baseCommit: String(row.base_commit),
-      taskRef: row.task_ref ? String(row.task_ref) : null,
-      headCommit: row.head_commit ? String(row.head_commit) : null,
-      fileScope: parseJson(String(row.file_scope_json), []),
-      priority: Number(row.priority),
-      urgent: Number(row.urgent) === 1,
-      parentTaskId: row.parent_task_id ? String(row.parent_task_id) : null,
-      proposalId: row.proposal_id ? String(row.proposal_id) : null,
-      planId: row.plan_id ? String(row.plan_id) : null,
-      planRevisionId: row.plan_revision_id ? String(row.plan_revision_id) : null,
-      trancheId: row.tranche_id ? String(row.tranche_id) : null,
-      workerPid: row.worker_pid ? Number(row.worker_pid) : null,
-      worktreePath: row.worktree_path ? String(row.worktree_path) : null,
-      sessionId: row.session_id ? String(row.session_id) : null,
-      sessionMode: row.session_mode as TaskRecord["sessionMode"],
-      sessionState: row.session_state as TaskRecord["sessionState"],
-      resumeParentSessionId: row.resume_parent_session_id ? String(row.resume_parent_session_id) : null,
-      lastCheckpointAt: row.last_checkpoint_at ? String(row.last_checkpoint_at) : null,
-      lastSeenPid: row.last_seen_pid ? Number(row.last_seen_pid) : null,
-      recoveryStatus: row.recovery_status as TaskRecord["recoveryStatus"],
-      inputTokens: Number(row.input_tokens),
-      cachedInputTokens: Number(row.cached_input_tokens),
-      outputTokens: Number(row.output_tokens),
-      totalTokens: Number(row.total_tokens),
-      refreshCount: Number(row.refresh_count),
-      canonVersionsSeen: parseJson(String(row.canon_versions_seen_json), {}),
-      objectionState: row.objection_state as TaskRecord["objectionState"],
-      instructionBundleId: row.instruction_bundle_id ? String(row.instruction_bundle_id) : null,
-      blockingDecisionIds: parseJson(String(row.blocking_decision_ids_json ?? "[]"), []),
-      requiredVerification: parseJson(String(row.required_verification_json), []),
-      contextData: parseJson(String(row.context_data_json), {}),
-      output: row.output_json ? parseJson(String(row.output_json), null) : null,
-      createdAt: String(row.created_at),
-      updatedAt: String(row.updated_at),
-      terminalReason: row.terminal_reason ? String(row.terminal_reason) : null
-    };
-  }
-
-  private mapProposal(row: Record<string, unknown>): ProposalRecord {
-    return {
-      id: String(row.id),
-      sourceTaskId: String(row.source_task_id),
-      planId: row.plan_id ? String(row.plan_id) : null,
-      planRevisionId: row.plan_revision_id ? String(row.plan_revision_id) : null,
-      trancheId: row.tranche_id ? String(row.tranche_id) : null,
-      repoPath: String(row.repo_path),
-      taskRef: String(row.task_ref),
-      headCommit: String(row.head_commit),
-      baseCommit: String(row.base_commit),
-      changedFiles: parseJson(String(row.changed_files_json), []),
-      summary: String(row.summary),
-      state: row.state as ProposalRecord["state"],
-      approvalStatus: row.approval_status as ProposalRecord["approvalStatus"],
-      priorityOverride: Number(row.priority_override) === 1,
-      createdAt: String(row.created_at),
-      updatedAt: String(row.updated_at)
-    };
-  }
-
-  private mapReviewReport(row: Record<string, unknown>): ReviewReportRecord {
-    return {
-      id: String(row.id),
-      proposalId: String(row.proposal_id),
-      taskId: String(row.task_id),
-      verdict: String(row.verdict),
-      confidence: String(row.confidence),
-      testsRun: parseJson(String(row.tests_run_json), []),
-      assertionsChecked: parseJson(String(row.assertions_checked_json), []),
-      blockingIssues: parseJson(String(row.blocking_issues_json), []),
-      recommendedFollowup: parseJson(String(row.recommended_followup_json), []),
-      createdAt: String(row.created_at)
-    };
-  }
-
-  private mapMergeBatch(row: Record<string, unknown>): MergeBatchRecord {
-    return {
-      id: String(row.id),
-      repoPath: String(row.repo_path),
-      proposalIds: parseJson(String(row.proposal_ids_json), []),
-      proposalRefs: parseJson(String(row.proposal_refs_json), []),
-      targetHead: String(row.target_head),
-      overlapKey: String(row.overlap_key),
-      state: row.state as MergeBatchRecord["state"],
-      waitStartedAt: String(row.wait_started_at),
-      waitUntil: String(row.wait_until),
-      triggerReason: String(row.trigger_reason),
-      verificationResult: parseJson(String(row.verification_result_json), {}),
-      appliedCommit: row.applied_commit ? String(row.applied_commit) : null,
-      createdAt: String(row.created_at),
-      updatedAt: String(row.updated_at)
-    };
-  }
-
-  private mapObjection(row: Record<string, unknown>): ObjectionRecord {
-    return {
-      id: String(row.id),
-      taskId: String(row.task_id),
-      agentRole: row.agent_role as ObjectionRecord["agentRole"],
-      level: row.level as ObjectionRecord["level"],
-      summary: String(row.summary),
-      rationale: String(row.rationale),
-      whyCurrentDirectionIsWrong: String(row.why_current_direction_is_wrong),
-      proposedAlternative: String(row.proposed_alternative),
-      affectedScope: parseJson(String(row.affected_scope_json), []),
-      relatedRefs: parseJson(String(row.related_refs_json), []),
-      timestamp: String(row.timestamp),
-      status: row.status as ObjectionRecord["status"],
-      managerDisposition: row.manager_disposition ? String(row.manager_disposition) : null,
-      dispositionAt: row.disposition_at ? String(row.disposition_at) : null
-    };
-  }
-
-  private mapTaskEvent(row: Record<string, unknown>): TaskEventRecord {
-    return {
-      id: String(row.id),
-      taskId: String(row.task_id),
-      kind: String(row.kind),
-      details: parseJson(String(row.details_json), {}),
-      createdAt: String(row.created_at)
-    };
-  }
-
-  private mapRepoLock(row: Record<string, unknown>): RepoLockRecord {
-    return {
-      repoPath: String(row.repo_path),
-      holderTaskId: String(row.holder_task_id),
-      lockFilePath: String(row.lock_file_path),
-      acquiredAt: String(row.acquired_at)
-    };
-  }
-
-  private mapIntake(row: Record<string, unknown>): IntakeRecord {
-    return {
-      id: String(row.id),
-      repoPath: String(row.repo_path),
-      brief: String(row.brief),
-      createdAt: String(row.created_at),
-      updatedAt: String(row.updated_at)
-    };
-  }
-
-  private mapPlan(row: Record<string, unknown>): PlanRecord {
-    return {
-      id: String(row.id),
-      intakeId: String(row.intake_id),
-      repoPath: String(row.repo_path),
-      goal: String(row.goal),
-      state: row.state as PlanRecord["state"],
-      currentRevisionId: row.current_revision_id ? String(row.current_revision_id) : null,
-      approvedRevisionId: row.approved_revision_id ? String(row.approved_revision_id) : null,
-      createdAt: String(row.created_at),
-      updatedAt: String(row.updated_at)
-    };
-  }
-
-  private mapPlanRevision(row: Record<string, unknown>): PlanRevisionRecord {
-    return {
-      id: String(row.id),
-      planId: String(row.plan_id),
-      revisionNumber: Number(row.revision_number),
-      summary: String(row.summary),
-      goal: String(row.goal),
-      successCriteria: parseJson(String(row.success_criteria_json), []),
-      scopeBoundaries: parseJson(String(row.scope_boundaries_json), []),
-      assumptions: parseJson(String(row.assumptions_json), []),
-      architectureDirection: String(row.architecture_direction),
-      risks: parseJson(String(row.risks_json), []),
-      acceptanceChecks: parseJson(String(row.acceptance_checks_json), []),
-      budgetPolicy: { ...defaultBudgetPolicy(), ...parseJson(String(row.budget_policy_json), {}) },
-      executionPolicy: { ...defaultExecutionPolicy(), ...parseJson(String(row.execution_policy_json), {}) },
-      createdAt: String(row.created_at),
-      approvedAt: row.approved_at ? String(row.approved_at) : null
-    };
-  }
-
-  private mapDecisionPoint(row: Record<string, unknown>): DecisionPointRecord {
-    return {
-      id: String(row.id),
-      planId: String(row.plan_id),
-      planRevisionId: row.plan_revision_id ? String(row.plan_revision_id) : null,
-      relatedTaskId: row.related_task_id ? String(row.related_task_id) : null,
-      relatedTrancheId: row.related_tranche_id ? String(row.related_tranche_id) : null,
-      question: String(row.question),
-      rationale: String(row.rationale),
-      recommendation: String(row.recommendation),
-      alternatives: parseJson(String(row.alternatives_json), []),
-      affectedScope: parseJson(String(row.affected_scope_json), []),
-      blocking: Number(row.blocking) === 1,
-      status: row.status as DecisionPointRecord["status"],
-      disposition: row.disposition ? String(row.disposition) : null,
-      createdAt: String(row.created_at),
-      updatedAt: String(row.updated_at)
-    };
-  }
-
-  private mapExecutionTranche(row: Record<string, unknown>): ExecutionTrancheRecord {
-    return {
-      id: String(row.id),
-      planId: String(row.plan_id),
-      planRevisionId: String(row.plan_revision_id),
-      position: Number(row.position),
-      repoPath: String(row.repo_path),
-      title: String(row.title),
-      goal: String(row.goal),
-      instructions: String(row.instructions),
-      fileScope: parseJson(String(row.file_scope_json), []),
-      requiredVerification: parseJson(String(row.required_verification_json), []),
-      priority: Number(row.priority),
-      urgent: Number(row.urgent) === 1,
-      state: row.state as ExecutionTrancheRecord["state"],
-      taskId: row.task_id ? String(row.task_id) : null,
-      createdAt: String(row.created_at),
-      updatedAt: String(row.updated_at)
-    };
-  }
-
-  private mapInstructionBundle(row: Record<string, unknown>): InstructionBundleRecord {
-    return {
-      id: String(row.id),
-      role: row.role as InstructionBundleRecord["role"],
-      repoPath: String(row.repo_path),
-      taskId: row.task_id ? String(row.task_id) : null,
-      planId: row.plan_id ? String(row.plan_id) : null,
-      planRevisionId: row.plan_revision_id ? String(row.plan_revision_id) : null,
-      sections: parseJson(String(row.sections_json), []),
-      createdAt: String(row.created_at)
-    };
-  }
-
-  private mapAutonomyState(row: Record<string, unknown>): AutonomyStateRecord {
-    return {
-      mode: row.mode as AutonomyStateRecord["mode"],
-      status: row.status as AutonomyStateRecord["status"],
-      planId: row.plan_id ? String(row.plan_id) : null,
-      planRevisionId: row.plan_revision_id ? String(row.plan_revision_id) : null,
-      pausedReason: row.paused_reason ? String(row.paused_reason) : null,
-      createdAt: String(row.created_at),
-      updatedAt: String(row.updated_at)
-    };
   }
 }

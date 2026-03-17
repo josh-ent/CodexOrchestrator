@@ -1,16 +1,10 @@
+import type { ControlRoomSnapshot } from "./control-room.js";
 import type {
   AutonomyStateRecord,
   DecisionPointRecord,
-  ExecutionTrancheRecord,
-  IntakeRecord,
   InstructionBundleRecord,
-  MergeBatchRecord,
   ObjectionRecord,
-  PlanRecord,
-  RepoLockRecord,
-  ProposalRecord,
-  SchedulerStatus,
-  TaskRecord
+  PlanRecord
 } from "./types.js";
 
 function escapeHtml(value: string): string {
@@ -75,21 +69,7 @@ function renderBundle(bundle: InstructionBundleRecord): string {
   </details>`;
 }
 
-export function renderDashboard(params: {
-  autonomy: AutonomyStateRecord;
-  scheduler: SchedulerStatus;
-  intakes: IntakeRecord[];
-  plans: PlanRecord[];
-  decisionPoints: DecisionPointRecord[];
-  tranches: ExecutionTrancheRecord[];
-  instructionBundles: InstructionBundleRecord[];
-  tasks: TaskRecord[];
-  proposals: ProposalRecord[];
-  objections: ObjectionRecord[];
-  mergeBatches: MergeBatchRecord[];
-  repoLocks: RepoLockRecord[];
-  canonDocs: Record<string, string>;
-}): string {
+export function renderDashboard(params: ControlRoomSnapshot): string {
   const tokenTotals = params.tasks.reduce(
     (accumulator, task) => ({
       inputTokens: accumulator.inputTokens + task.inputTokens,

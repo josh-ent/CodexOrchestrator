@@ -2,6 +2,7 @@ import http from "node:http";
 import { URL } from "node:url";
 import querystring from "node:querystring";
 import type { AddressInfo } from "node:net";
+import { buildControlRoomSnapshot } from "./control-room.js";
 import { renderDashboard } from "./html.js";
 import type {
   CreateDecisionPointInput,
@@ -99,30 +100,7 @@ export class OrchestratorHttpServer {
     const method = request.method ?? "GET";
 
     if (method === "GET" && url.pathname === "/") {
-      const html = renderDashboard({
-        autonomy: this.orchestrator.getAutonomyState(),
-        scheduler: this.orchestrator.getSchedulerStatus(),
-        intakes: this.orchestrator.listIntakes(),
-        plans: this.orchestrator.listPlans(),
-        decisionPoints: this.orchestrator.listDecisionPoints(),
-        tranches: this.orchestrator.listPlans().flatMap((plan) => {
-          const details = this.orchestrator.getPlan(plan.id) as { tranches?: unknown[] } | null;
-          return Array.isArray(details?.tranches) ? (details!.tranches as import("./types.js").ExecutionTrancheRecord[]) : [];
-        }),
-        instructionBundles: this.orchestrator.listInstructionBundles(),
-        tasks: this.orchestrator.listTasks(),
-        proposals: this.orchestrator.listProposals(),
-        objections: this.orchestrator.listObjections(),
-        mergeBatches: this.orchestrator.listMergeBatches(),
-        repoLocks: this.orchestrator.listRepoLocks(),
-        canonDocs: {
-          "MISSION.md": this.orchestrator.canon.readDoc("MISSION.md"),
-          "PLAN.md": this.orchestrator.canon.readDoc("PLAN.md"),
-          "DECISIONS.md": this.orchestrator.canon.readDoc("DECISIONS.md"),
-          "ARCHITECTURE.md": this.orchestrator.canon.readDoc("ARCHITECTURE.md"),
-          "GLOSSARY.md": this.orchestrator.canon.readDoc("GLOSSARY.md")
-        }
-      });
+      const html = renderDashboard(buildControlRoomSnapshot(this.orchestrator));
       response.writeHead(200, { "content-type": "text/html; charset=utf-8" });
       response.end(html);
       return;

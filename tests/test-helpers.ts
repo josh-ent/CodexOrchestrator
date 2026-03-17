@@ -7,6 +7,7 @@ import process from "node:process";
 import { loadConfig } from "../src/config.js";
 import { OrchestratorHttpServer } from "../src/http.js";
 import { createOrchestrator } from "../src/orchestrator.js";
+import type { DecisionPointRecord, ExecutionTrancheRecord, PlanRecord, PlanRevisionRecord } from "../src/types.js";
 
 export type TestOrchestrator = Awaited<ReturnType<typeof createOrchestrator>>;
 export type TestServerHarness = {
@@ -158,6 +159,20 @@ export async function startServerHarness(root: string): Promise<TestServerHarnes
 
 export async function pump(orchestrator: TestOrchestrator): Promise<void> {
   await (orchestrator as unknown as { tick(): Promise<void> }).tick();
+}
+
+export function planView(orchestrator: TestOrchestrator, planId: string): {
+  plan: PlanRecord;
+  currentRevision: PlanRevisionRecord | null;
+  tranches: ExecutionTrancheRecord[];
+  decisionPoints: DecisionPointRecord[];
+} {
+  return orchestrator.getPlan(planId) as {
+    plan: PlanRecord;
+    currentRevision: PlanRevisionRecord | null;
+    tranches: ExecutionTrancheRecord[];
+    decisionPoints: DecisionPointRecord[];
+  };
 }
 
 export async function pumpUntil<T>(

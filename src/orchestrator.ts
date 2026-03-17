@@ -21,6 +21,11 @@ import {
 } from "./git.js";
 import { chooseNextTask, getSchedulerStatus } from "./scheduler.js";
 import { buildWorkerPrompt } from "./worker-prompt.js";
+import {
+  createDecisionPointRecords,
+  createExecutionTranches,
+  createPlanRevisionRecord
+} from "./plan-records.js";
 import type {
   AutonomyStateRecord,
   CanonIndex,
@@ -276,6 +281,10 @@ export class Orchestrator {
     return this.db.listPlans();
   }
 
+  listExecutionTranches(planId?: string, planRevisionId?: string): ExecutionTrancheRecord[] {
+    return this.db.listExecutionTranches(planId, planRevisionId);
+  }
+
   getPlan(planId: string): Record<string, unknown> | null {
     const plan = this.db.getPlan(planId);
     if (!plan) {
@@ -440,13 +449,17 @@ export class Orchestrator {
       updatedAt: now
     };
     this.db.insertPlan(plan);
-    const revision = this.createPlanRevisionRecord(plan, 1, input);
+    const revision = createPlanRevisionRecord(plan, 1, input);
     this.db.insertPlanRevision(revision);
     plan.currentRevisionId = revision.id;
     plan.updatedAt = nowIso();
     this.db.updatePlan(plan);
-    this.replaceRevisionTranches(plan, revision, input.tranches ?? []);
-    this.createRevisionDecisionPoints(plan, revision, input.decisionPoints ?? []);
+    for (const tranche of createExecutionTranches(plan, revision, input.tranches ?? [], (repoPath) => this.normalizeRepoPath(repoPath))) {
+      this.db.insertExecutionTranche(tranche);
+    }
+    for (const decision of createDecisionPointRecords(plan, revision, input.decisionPoints ?? [])) {
+      this.db.insertDecisionPoint(decision);
+    }
     this.createDoctrineDecisionPoints(plan, revision);
     return this.getPlan(plan.id)!;
   }
@@ -454,7 +467,7 @@ export class Orchestrator {
   async createPlanRevision(planId: string, input: CreatePlanRevisionInput): Promise<Record<string, unknown>> {
     const plan = this.requirePlan(planId);
     const revisionNumber = this.db.listPlanRevisions(planId).length + 1;
-    const revision = this.createPlanRevisionRecord(plan, revisionNumber, input);
+    const revision = createPlanRevisionRecord(plan, revisionNumber, input);
     this.db.insertPlanRevision(revision);
     plan.currentRevisionId = revision.id;
     plan.updatedAt = nowIso();
@@ -463,8 +476,12 @@ export class Orchestrator {
       plan.approvedRevisionId = null;
     }
     this.db.updatePlan(plan);
-    this.replaceRevisionTranches(plan, revision, input.tranches ?? []);
-    this.createRevisionDecisionPoints(plan, revision, input.decisionPoints ?? []);
+    for (const tranche of createExecutionTranches(plan, revision, input.tranches ?? [], (repoPath) => this.normalizeRepoPath(repoPath))) {
+      this.db.insertExecutionTranche(tranche);
+    }
+    for (const decision of createDecisionPointRecords(plan, revision, input.decisionPoints ?? [])) {
+      this.db.insertDecisionPoint(decision);
+    }
     this.createDoctrineDecisionPoints(plan, revision);
     return this.getPlan(plan.id)!;
   }
@@ -1355,77 +1372,6 @@ export class Orchestrator {
     }
   }
 
-  private createPlanRevisionRecord(
-    plan: PlanRecord,
-    revisionNumber: number,
-    input: CreatePlanInput | CreatePlanRevisionInput
-  ): PlanRevisionRecord {
-    return {
-      id: createId("plan_revision"),
-      planId: plan.id,
-      revisionNumber,
-      summary: input.summary ?? plan.goal,
-      goal: input.goal ?? plan.goal,
-      successCriteria: input.successCriteria ?? [],
-      scopeBoundaries: input.scopeBoundaries ?? [],
-      assumptions: input.assumptions ?? [],
-      architectureDirection: input.architectureDirection ?? "",
-      risks: input.risks ?? [],
-      acceptanceChecks: input.acceptanceChecks ?? [],
-      budgetPolicy: this.normalizeBudgetPolicy(input.budgetPolicy),
-      executionPolicy: this.normalizeExecutionPolicy(plan.repoPath, input.executionPolicy),
-      createdAt: nowIso(),
-      approvedAt: null
-    };
-  }
-
-  private replaceRevisionTranches(plan: PlanRecord, revision: PlanRevisionRecord, trancheInputs: CreatePlanInput["tranches"] = []): void {
-    for (const [position, trancheInput] of trancheInputs.entries()) {
-      const tranche: ExecutionTrancheRecord = {
-        id: createId("tranche"),
-        planId: plan.id,
-        planRevisionId: revision.id,
-        position,
-        repoPath: this.normalizeRepoPath(trancheInput.repoPath ?? plan.repoPath),
-        title: trancheInput.title,
-        goal: trancheInput.goal,
-        instructions: trancheInput.instructions ?? "",
-        fileScope: trancheInput.fileScope ?? [],
-        requiredVerification: trancheInput.requiredVerification ?? [],
-        priority: trancheInput.priority ?? 0,
-        urgent: trancheInput.urgent ?? false,
-        state: "planned",
-        taskId: null,
-        createdAt: nowIso(),
-        updatedAt: nowIso()
-      };
-      this.db.insertExecutionTranche(tranche);
-    }
-  }
-
-  private createRevisionDecisionPoints(plan: PlanRecord, revision: PlanRevisionRecord, inputs: CreateDecisionPointInput[]): void {
-    for (const input of inputs) {
-      const decision: DecisionPointRecord = {
-        id: createId("decision"),
-        planId: plan.id,
-        planRevisionId: input.planRevisionId ?? revision.id,
-        relatedTaskId: input.relatedTaskId ?? null,
-        relatedTrancheId: input.relatedTrancheId ?? null,
-        question: input.question,
-        rationale: input.rationale,
-        recommendation: input.recommendation ?? "",
-        alternatives: input.alternatives ?? [],
-        affectedScope: input.affectedScope ?? [],
-        blocking: input.blocking ?? false,
-        status: "open",
-        disposition: null,
-        createdAt: nowIso(),
-        updatedAt: nowIso()
-      };
-      this.db.insertDecisionPoint(decision);
-    }
-  }
-
   private createDoctrineDecisionPoints(plan: PlanRecord, revision: PlanRevisionRecord): void {
     const targetAgentsPath = path.join(plan.repoPath, "AGENTS.md");
     const targetAgents = fs.existsSync(targetAgentsPath) ? fs.readFileSync(targetAgentsPath, "utf8") : null;
@@ -1439,23 +1385,6 @@ export class Orchestrator {
         affectedScope: ["instruction_bundle", "AGENTS.md"]
       });
     }
-  }
-
-  private normalizeBudgetPolicy(policy: Partial<PlanRevisionRecord["budgetPolicy"]> | undefined): PlanRevisionRecord["budgetPolicy"] {
-    return {
-      planBudgetTokens: policy?.planBudgetTokens ?? null,
-      taskBudgetTokens: policy?.taskBudgetTokens ?? null,
-      softWarningRatio: policy?.softWarningRatio ?? 0.8
-    };
-  }
-
-  private normalizeExecutionPolicy(repoPath: string, policy: Partial<PlanRevisionRecord["executionPolicy"]> | undefined): PlanRevisionRecord["executionPolicy"] {
-    return {
-      allowMergeApply: policy?.allowMergeApply ?? true,
-      allowExternalTools: policy?.allowExternalTools ?? true,
-      allowNetwork: policy?.allowNetwork ?? true,
-      repoScope: policy?.repoScope?.length ? policy.repoScope : [repoPath]
-    };
   }
 
   private buildTaskInstructionBundle(task: TaskRecord): InstructionBundleRecord {
