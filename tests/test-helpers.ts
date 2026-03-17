@@ -80,6 +80,60 @@ export async function wait(ms: number): Promise<void> {
   await new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function isProcessAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function walkFiles(root: string, visit: (filePath: string) => void): void {
+  if (!fs.existsSync(root)) {
+    return;
+  }
+  for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+    const entryPath = path.join(root, entry.name);
+    if (entry.isDirectory()) {
+      walkFiles(entryPath, visit);
+      continue;
+    }
+    visit(entryPath);
+  }
+}
+
+export function assertUnlockedTree(root: string): void {
+  const lockPaths: string[] = [];
+  walkFiles(root, (filePath) => {
+    const base = path.basename(filePath);
+    if (base.endsWith(".lock") || base.endsWith(".lock.json")) {
+      lockPaths.push(filePath);
+    }
+  });
+  assert.deepEqual(lockPaths, [], `Expected no lingering lock files under ${root}`);
+
+  const livePids: number[] = [];
+  walkFiles(root, (filePath) => {
+    if (path.basename(filePath) !== "status.json") {
+      return;
+    }
+    const status = JSON.parse(fs.readFileSync(filePath, "utf8")) as { hostPid?: number };
+    if (status.hostPid && isProcessAlive(status.hostPid)) {
+      livePids.push(status.hostPid);
+    }
+  });
+  assert.deepEqual(livePids, [], `Expected no live worker processes under ${root}`);
+
+  const probePath = path.join(root, ".artifact-write-probe");
+  fs.writeFileSync(probePath, "ok\n");
+  fs.rmSync(probePath, { force: true });
+}
+
+export function assertArtifactsReleased(root: string): void {
+  assertUnlockedTree(root);
+}
+
 export async function pump(orchestrator: TestOrchestrator): Promise<void> {
   await (orchestrator as unknown as { tick(): Promise<void> }).tick();
 }

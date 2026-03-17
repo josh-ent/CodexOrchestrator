@@ -6,7 +6,7 @@ import path from "node:path";
 import process from "node:process";
 import { execFileSync, spawn } from "node:child_process";
 import { createOrchestrator } from "../src/orchestrator.js";
-import { wait } from "./test-helpers.js";
+import { assertArtifactsReleased, assertUnlockedTree, wait } from "./test-helpers.js";
 
 const RUN_LIVE = process.env.ORCHESTRATOR_RUN_LIVE_CLI_TESTS === "1";
 
@@ -236,11 +236,15 @@ test(
       repoPath,
       prompt: 'Reply with {"ok":true} and nothing else.'
     });
-
-    const status = result.status as { sessionId: string | null; usage: { totalTokens: number } };
-    assert.ok(status.sessionId);
-    assert.ok(status.usage.totalTokens > 0);
-    assert.deepEqual(result.output, { ok: true });
+    try {
+      const status = result.status as { sessionId: string | null; usage: { totalTokens: number } };
+      assert.ok(status.sessionId);
+      assert.ok(status.usage.totalTokens > 0);
+      assert.deepEqual(result.output, { ok: true });
+    } finally {
+      assertUnlockedTree(repoPath);
+      assertUnlockedTree(result.runtimeRoot);
+    }
   }
 );
 
@@ -263,8 +267,13 @@ test(
       prompt: 'Reply with {"step":2} and nothing else.',
       sessionId: firstSession.sessionId
     });
-
-    assert.deepEqual(second.output, { step: 2 });
+    try {
+      assert.deepEqual(second.output, { step: 2 });
+    } finally {
+      assertUnlockedTree(repoPath);
+      assertUnlockedTree(first.runtimeRoot);
+      assertUnlockedTree(second.runtimeRoot);
+    }
   }
 );
 
@@ -300,6 +309,7 @@ test(
       assert.ok(proposal?.changedFiles.includes("live-implement.txt"));
       await orchestrator.shutdown();
     } finally {
+      assertArtifactsReleased(root);
       restoreEnv();
     }
   }
@@ -349,6 +359,7 @@ test(
       assert.equal(reviewTask.repoPath, targetRepo);
       await orchestrator.shutdown();
     } finally {
+      assertArtifactsReleased(root);
       restoreEnv();
     }
   }
@@ -400,6 +411,7 @@ test(
       assert.ok((finished?.totalTokens ?? 0) > 0);
       await orchestrator.shutdown();
     } finally {
+      assertArtifactsReleased(root);
       restoreEnv();
     }
   }
@@ -437,6 +449,7 @@ test(
       assert.ok(finished.totalTokens > 0);
       await orchestrator.shutdown();
     } finally {
+      assertArtifactsReleased(root);
       restoreEnv();
     }
   }
@@ -476,6 +489,7 @@ test(
       assert.equal(objections[0]?.status, "open");
       await orchestrator.shutdown();
     } finally {
+      assertArtifactsReleased(root);
       restoreEnv();
     }
   }
@@ -547,6 +561,7 @@ test(
       assert.ok(proposalStates.every((state) => state === "applied"));
       await orchestrator.shutdown();
     } finally {
+      assertArtifactsReleased(root);
       restoreEnv();
     }
   }

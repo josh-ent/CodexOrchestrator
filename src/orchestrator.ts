@@ -94,9 +94,26 @@ export class Orchestrator {
 
   async shutdown(): Promise<void> {
     this.stopScheduler();
-    for (const running of this.running.values()) {
-      running.child.kill("SIGTERM");
-    }
+    const exits = [...this.running.values()].map(
+      (running) =>
+        new Promise<void>((resolve) => {
+          if (running.child.exitCode !== null || running.child.killed) {
+            resolve();
+            return;
+          }
+          const timer = setTimeout(() => {
+            if (running.child.exitCode === null && !running.child.killed) {
+              running.child.kill("SIGKILL");
+            }
+          }, 2000);
+          running.child.once("close", () => {
+            clearTimeout(timer);
+            resolve();
+          });
+          running.child.kill("SIGTERM");
+        })
+    );
+    await Promise.all(exits);
     this.running.clear();
     this.db.close();
   }

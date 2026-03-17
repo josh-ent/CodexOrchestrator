@@ -5,7 +5,7 @@ import path from "node:path";
 import { loadConfig } from "../src/config.js";
 import { OrchestratorHttpServer } from "../src/http.js";
 import { createOrchestrator } from "../src/orchestrator.js";
-import { makeRoot, setFakeWorkerEnv } from "./test-helpers.js";
+import { assertArtifactsReleased, makeRoot, setFakeWorkerEnv } from "./test-helpers.js";
 
 function mcpServerPath(): string {
   return path.join(process.cwd(), "dist/src/mcp-server.js");
@@ -83,6 +83,7 @@ test("mcp server exposes scheduler and session tools", async () => {
     await server.stop();
     await orchestrator.shutdown();
   } finally {
+    assertArtifactsReleased(root);
     restoreEnv();
   }
 });

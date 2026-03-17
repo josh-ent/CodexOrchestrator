@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { loadConfig } from "../src/config.js";
 import { OrchestratorHttpServer } from "../src/http.js";
 import { createOrchestrator } from "../src/orchestrator.js";
-import { implementOutput, makeRoot, pumpUntil, setFakeWorkerEnv, writeScenario } from "./test-helpers.js";
+import { assertArtifactsReleased, implementOutput, makeRoot, pumpUntil, setFakeWorkerEnv, writeScenario } from "./test-helpers.js";
 
 test("http server exposes session state, recovery state, and token totals in dashboard", async () => {
   const { root, targetRepo, scenarioDir } = makeRoot();
@@ -49,6 +49,7 @@ test("http server exposes session state, recovery state, and token totals in das
     await server.stop();
     await orchestrator.shutdown();
   } finally {
+    assertArtifactsReleased(root);
     restoreEnv();
   }
 });

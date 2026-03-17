@@ -5,6 +5,7 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { createOrchestrator } from "../src/orchestrator.js";
 import {
+  assertArtifactsReleased,
   implementOutput,
   makeRoot,
   mergeOutput,
@@ -47,6 +48,7 @@ test("implement task runs in a session, records tokens, and creates a proposal r
     assert.equal(proposal!.taskRef, finished.taskRef);
     await orchestrator.shutdown();
   } finally {
+    assertArtifactsReleased(root);
     restoreEnv();
   }
 });
@@ -116,6 +118,7 @@ test("full happy path runs implement, review, approval, and merge end to end", a
     assert.equal(batch?.state, "applied");
     await orchestrator.shutdown();
   } finally {
+    assertArtifactsReleased(root);
     restoreEnv();
   }
 });
@@ -164,6 +167,7 @@ test("live formal objections pause the task immediately and can be resolved back
     assert.ok(finished);
     await orchestrator.shutdown();
   } finally {
+    assertArtifactsReleased(root);
     restoreEnv();
   }
 });
@@ -200,6 +204,7 @@ test("review tasks inherit the proposal repository", async () => {
     assert.equal(reviewTask.repoPath, targetRepo);
     await orchestrator.shutdown();
   } finally {
+    assertArtifactsReleased(root);
     restoreEnv();
   }
 });
@@ -245,6 +250,7 @@ test("restart recovery schedules session resume and completes the task", async (
     assert.ok(finished?.headCommit);
     await orchestrator.shutdown();
   } finally {
+    assertArtifactsReleased(root);
     restoreEnv();
   }
 });
@@ -288,6 +294,7 @@ test("bootstrap fallback is scheduled when a running task has worktree state but
     assert.ok(finished);
     await orchestrator.shutdown();
   } finally {
+    assertArtifactsReleased(root);
     restoreEnv();
   }
 });
@@ -329,6 +336,7 @@ test("merge batching groups overlapping approved proposals by count trigger", as
     assert.ok(mergeTask);
     await orchestrator.shutdown();
   } finally {
+    assertArtifactsReleased(root);
     restoreEnv();
   }
 });
@@ -361,6 +369,7 @@ test("merge batching queues a single approved proposal by timeout trigger", asyn
     assert.ok(mergeTask);
     await orchestrator.shutdown();
   } finally {
+    assertArtifactsReleased(root);
     restoreEnv();
   }
 });
@@ -399,6 +408,7 @@ test("canon refresh events update the task worldview", async () => {
     assert.ok(events.some((event) => event.kind === "canon_refresh"));
     await orchestrator.shutdown();
   } finally {
+    assertArtifactsReleased(root);
     restoreEnv();
   }
 });
