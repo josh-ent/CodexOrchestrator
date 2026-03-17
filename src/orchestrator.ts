@@ -97,12 +97,12 @@ export class Orchestrator {
     const exits = [...this.running.values()].map(
       (running) =>
         new Promise<void>((resolve) => {
-          if (running.child.exitCode !== null || running.child.killed) {
+          if (running.child.exitCode !== null) {
             resolve();
             return;
           }
           const timer = setTimeout(() => {
-            if (running.child.exitCode === null && !running.child.killed) {
+            if (running.child.exitCode === null) {
               running.child.kill("SIGKILL");
             }
           }, 2000);
@@ -544,7 +544,6 @@ export class Orchestrator {
     if (current.state !== "running") {
       return;
     }
-    current.output = readWorkerResult(current.type, status.lastMessagePath);
     current.sessionId = status.sessionId ?? current.sessionId;
     current.sessionState = status.state;
     current.inputTokens = status.usage.inputTokens;
@@ -552,26 +551,28 @@ export class Orchestrator {
     current.outputTokens = status.usage.outputTokens;
     current.totalTokens = status.usage.totalTokens;
 
-    if (current.output?.refreshes?.length) {
-      current.refreshCount += current.output.refreshes.length;
-      for (const refresh of current.output.refreshes) {
-        this.recordTaskEvent(current.id, "self_refresh", refresh as unknown as Record<string, unknown>);
-      }
-    }
-
-    if (current.output?.concerns?.length) {
-      this.recordTaskEvent(current.id, "concerns", { concerns: current.output.concerns });
-    }
-    if (current.output?.doc_change_suggestions?.length) {
-      this.recordTaskEvent(current.id, "doc_change_suggestions", { suggestions: current.output.doc_change_suggestions });
-    }
-
-    if (current.output?.formal_objection && current.objectionState !== "formal_objection") {
-      this.raiseFormalObjection(current, current.output.formal_objection, "worker_final_output");
-      return;
-    }
-
     try {
+      current.output = readWorkerResult(current.type, status.lastMessagePath);
+
+      if (current.output?.refreshes?.length) {
+        current.refreshCount += current.output.refreshes.length;
+        for (const refresh of current.output.refreshes) {
+          this.recordTaskEvent(current.id, "self_refresh", refresh as unknown as Record<string, unknown>);
+        }
+      }
+
+      if (current.output?.concerns?.length) {
+        this.recordTaskEvent(current.id, "concerns", { concerns: current.output.concerns });
+      }
+      if (current.output?.doc_change_suggestions?.length) {
+        this.recordTaskEvent(current.id, "doc_change_suggestions", { suggestions: current.output.doc_change_suggestions });
+      }
+
+      if (current.output?.formal_objection && current.objectionState !== "formal_objection") {
+        this.raiseFormalObjection(current, current.output.formal_objection, "worker_final_output");
+        return;
+      }
+
       if (status.exitCode !== 0) {
         throw new Error(status.error ?? `worker exited with ${status.exitCode}`);
       }
@@ -923,17 +924,18 @@ export class Orchestrator {
     if (existing) {
       return;
     }
+    const sanitized = this.sanitizeFormalObjectionPayload(payload);
     const objection: ObjectionRecord = {
       id: createId("objection"),
       taskId: task.id,
       agentRole: task.type,
       level: "formal_objection",
-      summary: payload.summary,
-      rationale: payload.rationale,
-      whyCurrentDirectionIsWrong: payload.why_current_direction_is_wrong,
-      proposedAlternative: payload.proposed_alternative,
-      affectedScope: payload.affected_scope,
-      relatedRefs: payload.related_refs,
+      summary: sanitized.summary,
+      rationale: sanitized.rationale,
+      whyCurrentDirectionIsWrong: sanitized.why_current_direction_is_wrong,
+      proposedAlternative: sanitized.proposed_alternative,
+      affectedScope: sanitized.affected_scope,
+      relatedRefs: sanitized.related_refs,
       timestamp: nowIso(),
       status: "open",
       managerDisposition: null,
@@ -949,6 +951,27 @@ export class Orchestrator {
     this.recordTaskEvent(task.id, "formal_objection", { objectionId: objection.id, source });
     this.stopRunningProcess(task.id);
     this.releaseTaskLeases(task);
+  }
+
+  private sanitizeFormalObjectionPayload(payload: NonNullable<WorkerResult["formal_objection"]>): NonNullable<WorkerResult["formal_objection"]> {
+    const coerceText = (value: unknown): string => {
+      if (typeof value === "string") {
+        return value;
+      }
+      if (value === null || value === undefined) {
+        return "";
+      }
+      return typeof value === "object" ? JSON.stringify(value) : String(value);
+    };
+    const coerceList = (value: unknown): string[] => (Array.isArray(value) ? value.map((item) => coerceText(item)).filter(Boolean) : []);
+    return {
+      summary: coerceText(payload.summary),
+      rationale: coerceText(payload.rationale),
+      why_current_direction_is_wrong: coerceText(payload.why_current_direction_is_wrong),
+      proposed_alternative: coerceText(payload.proposed_alternative),
+      affected_scope: coerceList(payload.affected_scope),
+      related_refs: coerceList(payload.related_refs)
+    };
   }
 
   private flagOverdueObjections(): void {
@@ -999,8 +1022,9 @@ export class Orchestrator {
     if (!running) {
       return;
     }
-    running.child.kill("SIGTERM");
-    this.running.delete(taskId);
+    if (running.child.exitCode === null && !running.child.killed) {
+      running.child.kill("SIGTERM");
+    }
   }
 
   private isProcessAlive(pid: number | null): boolean {

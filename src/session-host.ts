@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import type { SessionHostStatus, SessionMode, TokenUsage } from "./types.js";
 
 interface Args {
@@ -66,20 +66,9 @@ function buildCommand(args: Args): string[] {
     if (!args.sessionId) {
       throw new Error("Resume mode requires session id");
     }
-    return [...args.workerArgs, "exec", "resume", args.sessionId, "-", "--json", "-o", args.lastMessagePath];
+    return [...args.workerArgs, "exec", "resume", "--full-auto", "--json", "-o", args.lastMessagePath, args.sessionId, "-"];
   }
-  return [
-    ...args.workerArgs,
-    "exec",
-    "-",
-    "--json",
-    "-C",
-    args.worktreePath,
-    "-s",
-    "workspace-write",
-    "-o",
-    args.lastMessagePath
-  ];
+  return [...args.workerArgs, "exec", "--json", "-C", args.worktreePath, "-s", "workspace-write", "-o", args.lastMessagePath, "-"];
 }
 
 async function main(): Promise<void> {
@@ -122,6 +111,7 @@ async function main(): Promise<void> {
     cwd: args.worktreePath,
     stdio: ["pipe", "pipe", "pipe"]
   });
+  installSignalHandlers(child);
 
   child.stdin.write(prompt);
   child.stdin.end();
@@ -189,6 +179,36 @@ async function main(): Promise<void> {
 
   child.on("close", (code) => {
     update(code === 0 ? "completed" : "failed", { exitCode: code ?? 0, error: code === 0 ? null : `worker exited with ${code ?? 0}` });
+  });
+}
+
+function installSignalHandlers(child: ChildProcess): void {
+  let shuttingDown = false;
+  const stop = (signal: NodeJS.Signals): void => {
+    if (shuttingDown) {
+      return;
+    }
+    shuttingDown = true;
+    if (child.exitCode !== null) {
+      process.exit(0);
+      return;
+    }
+    const timer = setTimeout(() => {
+      if (child.exitCode === null) {
+        child.kill("SIGKILL");
+      }
+    }, 2000);
+    child.once("close", () => {
+      clearTimeout(timer);
+      process.exit(0);
+    });
+    child.kill(signal);
+  };
+  process.on("SIGTERM", () => {
+    stop("SIGTERM");
+  });
+  process.on("SIGINT", () => {
+    stop("SIGINT");
   });
 }
 

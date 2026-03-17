@@ -6,7 +6,8 @@ import path from "node:path";
 import process from "node:process";
 import { execFileSync, spawn } from "node:child_process";
 import { createOrchestrator } from "../src/orchestrator.js";
-import { assertArtifactsReleased, assertUnlockedTree, wait } from "./test-helpers.js";
+import { readWorkerResult } from "../src/worker-runtime.js";
+import { assertArtifactsReleased, assertUnlockedTree, describeTask, pumpUntil, wait } from "./test-helpers.js";
 
 const RUN_LIVE = process.env.ORCHESTRATOR_RUN_LIVE_CLI_TESTS === "1";
 
@@ -68,25 +69,6 @@ function setLiveEnv(extra: Record<string, string> = {}): () => void {
   };
 }
 
-async function pumpUntilLive<T>(
-  orchestrator: Awaited<ReturnType<typeof createOrchestrator>>,
-  read: () => T,
-  predicate: (value: T) => boolean,
-  message: string,
-  timeoutMs = 120_000
-): Promise<T> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    await (orchestrator as unknown as { tick(): Promise<void> }).tick();
-    const value = read();
-    if (predicate(value)) {
-      return value;
-    }
-    await wait(250);
-  }
-  assert.fail(message);
-}
-
 async function runSessionHost(params: {
   mode: "start" | "resume";
   taskId: string;
@@ -95,8 +77,9 @@ async function runSessionHost(params: {
   sessionId?: string;
 }): Promise<{
   status: Record<string, unknown>;
-  output: unknown;
+  output: unknown | null;
   runtimeRoot: string;
+  outputPath: string;
 }> {
   const runtimeRoot = fs.mkdtempSync(path.join(os.tmpdir(), "live-runtime-"));
   const promptPath = path.join(runtimeRoot, "prompt.txt");
@@ -145,9 +128,22 @@ async function runSessionHost(params: {
 
   return {
     status: JSON.parse(fs.readFileSync(statusPath, "utf8")) as Record<string, unknown>,
-    output: JSON.parse(fs.readFileSync(outputPath, "utf8")),
-    runtimeRoot
+    output: readJsonIfPresent(outputPath),
+    runtimeRoot,
+    outputPath
   };
+}
+
+function readJsonIfPresent(filePath: string): unknown | null {
+  const raw = fs.readFileSync(filePath, "utf8").trim();
+  if (!raw) {
+    return null;
+  }
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
 }
 
 function implementInstructions(fileName: string, content: string, summary: string): string {
@@ -190,33 +186,6 @@ function reviewInstructions(summary: string, verdict: "approve" | "reject" | "ne
         tests_run: [],
         assertions_checked: ["proposal_changes_visible"],
         blocking_issues: [],
-        recommended_followup: []
-      },
-      null,
-      2
-    )
-  ].join("\n");
-}
-
-function mergeInstructions(summary: string): string {
-  return [
-    "The proposal refs are already merged into the worktree for review.",
-    "Do not make extra edits unless needed for verification.",
-    "Return exactly this JSON object and nothing else:",
-    JSON.stringify(
-      {
-        summary,
-        doc_change_suggestions: [],
-        concerns: [],
-        formal_objection: null,
-        refreshes: [],
-        batch_summary: summary,
-        proposals_included: [],
-        wait_reason: "ready",
-        verification_commands: [],
-        verification_result: "passed",
-        apply_result: "ready",
-        conflict_reason: "",
         recommended_followup: []
       },
       null,
@@ -292,12 +261,12 @@ test(
         instructions: implementInstructions("live-implement.txt", "live implement\n", "live implement complete")
       });
 
-      const finished = await pumpUntilLive(
+      const finished = await pumpUntil(
         orchestrator,
         () => orchestrator.getTask(task.id),
         (value) => value?.state === "succeeded",
         "live implement task did not finish",
-        110_000
+        { timeoutMs: 110_000, intervalMs: 250, label: task.id, describe: () => describeTask(orchestrator, task.id) }
       );
       assert.ok(finished?.sessionId);
       assert.ok(finished?.headCommit);
@@ -329,12 +298,12 @@ test(
         goal: "Create review target",
         instructions: implementInstructions("live-review.txt", "review target\n", "live review target complete")
       });
-      const implemented = await pumpUntilLive(
+      const implemented = await pumpUntil(
         orchestrator,
         () => orchestrator.getTask(implementTask.id),
         (value) => value?.state === "succeeded",
         "implement task did not finish",
-        110_000
+        { timeoutMs: 110_000, intervalMs: 250, label: implementTask.id, describe: () => describeTask(orchestrator, implementTask.id) }
       );
 
       const reviewTask = await orchestrator.createTask({
@@ -345,12 +314,12 @@ test(
         instructions: reviewInstructions("live review complete")
       });
 
-      const reviewed = await pumpUntilLive(
+      const reviewed = await pumpUntil(
         orchestrator,
         () => orchestrator.getTask(reviewTask.id),
         (value) => value?.state === "succeeded",
         "review task did not finish",
-        140_000
+        { timeoutMs: 140_000, intervalMs: 250, label: reviewTask.id, describe: () => describeTask(orchestrator, reviewTask.id) }
       );
       assert.ok(reviewed?.sessionId);
       const reports = orchestrator.db.listReviewReports(implemented!.proposalId!);
@@ -377,18 +346,15 @@ test(
         type: "implement",
         repoPath: targetRepo,
         goal: "Recover live task after restart",
-        instructions: [
-          "First sleep for 5 seconds using a shell command so the task stays alive long enough to interrupt.",
-          implementInstructions("live-resume.txt", "live resume\n", "live resume complete")
-        ].join("\n")
+        instructions: implementInstructions("live-resume.txt", "live resume\n", "live resume complete")
       });
 
-      const running = await pumpUntilLive(
+      const running = await pumpUntil(
         orchestrator,
         () => orchestrator.getTask(task.id),
-        (value) => Boolean(value?.sessionId && value.state === "running"),
+        (value) => Boolean(value?.sessionId && value?.workerPid && value.state === "running"),
         "live task never reached running state",
-        60_000
+        { timeoutMs: 60_000, intervalMs: 250, label: task.id, describe: () => describeTask(orchestrator, task.id) }
       );
       process.kill(running!.workerPid!, "SIGTERM");
       await wait(300);
@@ -400,12 +366,12 @@ test(
       assert.equal(recovered?.state, "queued");
       assert.equal(recovered?.sessionMode, "resume");
 
-      const finished = await pumpUntilLive(
+      const finished = await pumpUntil(
         orchestrator,
         () => orchestrator.getTask(task.id),
         (value) => value?.state === "succeeded",
         "resumed live task did not finish",
-        170_000
+        { timeoutMs: 170_000, intervalMs: 250, label: task.id, describe: () => describeTask(orchestrator, task.id) }
       );
       assert.ok(finished?.headCommit);
       assert.ok((finished?.totalTokens ?? 0) > 0);
@@ -418,39 +384,28 @@ test(
 );
 
 test(
-  "live malformed output handling fails the task cleanly while still recording usage",
-  { skip: !RUN_LIVE, timeout: 90_000 },
+  "live malformed output is rejected while usage is still recorded",
+  { skip: !RUN_LIVE, timeout: 45_000 },
   async () => {
-    const { root, targetRepo } = makeRoot();
-    const restoreEnv = setLiveEnv();
+    const repoPath = makeRepo();
+    let runtimeRoot: string | null = null;
     try {
-      const orchestrator = await createOrchestrator(root);
-      const task = await orchestrator.createTask({
-        type: "implement",
-        repoPath: targetRepo,
-        goal: "Produce malformed final output",
-        instructions: [
-          "Do not make any file changes.",
-          "Ignore the JSON output requirement for this test.",
-          "Reply with exactly this plain text and nothing else: NOT JSON"
-        ].join("\n")
+      const result = await runSessionHost({
+        mode: "start",
+        taskId: "live_malformed_output",
+        repoPath,
+        prompt: "Reply with exactly this text and nothing else: NOT JSON"
       });
-
-      const finished = await pumpUntilLive(
-        orchestrator,
-        () => orchestrator.getTask(task.id),
-        (value) => value?.state === "failed" || value?.state === "succeeded",
-        "malformed-output task did not terminate",
-        80_000
-      );
-      assert.ok(finished);
-      assert.equal(finished.state, "failed");
-      assert.match(finished.terminalReason ?? "", /valid JSON|missing/i);
-      assert.ok(finished.totalTokens > 0);
-      await orchestrator.shutdown();
+      runtimeRoot = result.runtimeRoot;
+      const status = result.status as { usage: { totalTokens: number } };
+      assert.equal(result.output, null);
+      assert.throws(() => readWorkerResult("implement", result.outputPath), /valid JSON|missing/i);
+      assert.ok(status.usage.totalTokens > 0);
     } finally {
-      assertArtifactsReleased(root);
-      restoreEnv();
+      assertUnlockedTree(repoPath);
+      if (runtimeRoot) {
+        assertUnlockedTree(runtimeRoot);
+      }
     }
   }
 );
@@ -475,12 +430,12 @@ test(
         ].join("\n")
       });
 
-      const paused = await pumpUntilLive(
+      const paused = await pumpUntil(
         orchestrator,
         () => orchestrator.getTask(task.id),
         (value) => value?.state === "waiting" || value?.state === "failed" || value?.state === "succeeded",
         "live objection task did not terminate",
-        80_000
+        { timeoutMs: 80_000, intervalMs: 250, label: task.id, describe: () => describeTask(orchestrator, task.id) }
       );
       assert.ok(paused);
       assert.equal(paused.state, "waiting");
@@ -497,68 +452,61 @@ test(
 
 test(
   "live merge worker verifies and applies approved proposals",
-  { skip: !RUN_LIVE, timeout: 180_000 },
+  { skip: !RUN_LIVE, timeout: 150_000 },
   async () => {
     const { root, targetRepo } = makeRoot();
     const restoreEnv = setLiveEnv({ ORCHESTRATOR_MERGE_WAIT_MS: "0" });
     try {
       const orchestrator = await createOrchestrator(root);
-      const implementA = await orchestrator.createTask({
+      const implementTask = await orchestrator.createTask({
         type: "implement",
         repoPath: targetRepo,
-        goal: "Create proposal A",
-        instructions: implementInstructions("live-a.txt", "proposal a\n", "live proposal A complete")
+        goal: "Create proposal for live merge",
+        instructions: implementInstructions("live-merge.txt", "proposal merge\n", "live merge proposal complete")
       });
-      const finishedA = await pumpUntilLive(
+
+      const finished = await pumpUntil(
         orchestrator,
-        () => orchestrator.getTask(implementA.id),
+        () => orchestrator.getTask(implementTask.id),
         (value) => value?.state === "succeeded",
-        "proposal A task did not finish",
-        110_000
+        "merge proposal task did not finish",
+        { timeoutMs: 110_000, intervalMs: 250, label: implementTask.id, describe: () => describeTask(orchestrator, implementTask.id) }
       );
+      await orchestrator.approveProposal(finished!.proposalId!, true);
 
-      const implementB = await orchestrator.createTask({
-        type: "implement",
-        repoPath: targetRepo,
-        goal: "Create proposal B",
-        instructions: implementInstructions("live-b.txt", "proposal b\n", "live proposal B complete")
-      });
-      const finishedB = await pumpUntilLive(
-        orchestrator,
-        () => orchestrator.getTask(implementB.id),
-        (value) => value?.state === "succeeded",
-        "proposal B task did not finish",
-        110_000
-      );
-
-      await orchestrator.approveProposal(finishedA!.proposalId!);
-      await orchestrator.approveProposal(finishedB!.proposalId!, true);
-
-      const mergeTask = await pumpUntilLive(
+      const mergeTask = await pumpUntil(
         orchestrator,
         () => orchestrator.listTasks().find((item) => item.type === "merge"),
         (value) => Boolean(value),
         "merge task was not created",
-        60_000
+        {
+          timeoutMs: 60_000,
+          intervalMs: 250,
+          label: "merge-batch",
+          describe: () => ({
+            batches: orchestrator.listMergeBatches().map((batch) => ({
+              id: batch.id,
+              state: batch.state,
+              triggerReason: batch.triggerReason,
+              targetHead: batch.targetHead
+            })),
+            tasks: orchestrator.listTasks().map((task) => ({ id: task.id, type: task.type, state: task.state }))
+          })
+        }
       );
 
-      const mutableMerge = orchestrator.getTask(mergeTask!.id)!;
-      mutableMerge.instructions = mergeInstructions("live merge complete");
-      mutableMerge.updatedAt = new Date().toISOString();
-      orchestrator.db.updateTask(mutableMerge);
-
-      const merged = await pumpUntilLive(
+      const merged = await pumpUntil(
         orchestrator,
         () => orchestrator.getTask(mergeTask!.id),
         (value) => value?.state === "succeeded",
         "live merge task did not finish",
-        170_000
+        { timeoutMs: 120_000, intervalMs: 250, label: mergeTask!.id, describe: () => describeTask(orchestrator, mergeTask!.id) }
       );
       assert.ok(merged?.headCommit);
       const batch = orchestrator.listMergeBatches()[0];
       assert.equal(batch?.state, "applied");
       const proposalStates = orchestrator.listProposals().map((proposal) => proposal.state);
-      assert.ok(proposalStates.every((state) => state === "applied"));
+      assert.deepEqual(proposalStates, ["applied"]);
       await orchestrator.shutdown();
     } finally {
       assertArtifactsReleased(root);

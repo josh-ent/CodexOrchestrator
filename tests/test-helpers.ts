@@ -142,17 +142,81 @@ export async function pumpUntil<T>(
   orchestrator: TestOrchestrator,
   read: () => T,
   predicate: (value: T) => boolean,
-  message: string
+  message: string,
+  options: {
+    timeoutMs?: number;
+    intervalMs?: number;
+    label?: string;
+    describe?: (value: T) => unknown;
+  } = {}
 ): Promise<T> {
-  for (let attempt = 0; attempt < 120; attempt += 1) {
+  const timeoutMs = options.timeoutMs ?? 6_000;
+  const intervalMs = options.intervalMs ?? 50;
+  const deadline = Date.now() + timeoutMs;
+  let nextProgressAt = Date.now();
+  while (Date.now() < deadline) {
     await pump(orchestrator);
     const value = read();
     if (predicate(value)) {
       return value;
     }
-    await wait(50);
+    if (options.label && Date.now() >= nextProgressAt) {
+      const details = options.describe ? options.describe(value) : value;
+      process.stderr.write(`[test-progress:${options.label}] ${formatDebug(details)}\n`);
+      nextProgressAt = Date.now() + 5_000;
+    }
+    await wait(intervalMs);
   }
-  assert.fail(message);
+  const value = read();
+  const suffix = options.describe ? `\n${formatDebug(options.describe(value))}` : "";
+  assert.fail(`${message}${suffix}`);
+}
+
+export function describeTask(orchestrator: TestOrchestrator, taskId: string): Record<string, unknown> {
+  const task = orchestrator.getTask(taskId);
+  if (!task) {
+    return { taskId, missing: true };
+  }
+  const session = orchestrator.getSessionState(taskId) as { runtimeStatus?: { logPath?: string } };
+  const events = orchestrator.getTaskEvents(taskId).slice(-5).map((event) => ({
+    kind: event.kind,
+    createdAt: event.createdAt
+  }));
+  return {
+    taskId,
+    type: task.type,
+    state: task.state,
+    sessionId: task.sessionId,
+    sessionMode: task.sessionMode,
+    sessionState: task.sessionState,
+    recoveryStatus: task.recoveryStatus,
+    workerPid: task.workerPid,
+    totalTokens: task.totalTokens,
+    terminalReason: task.terminalReason,
+    runtimeState: session.runtimeStatus ?? null,
+    recentEvents: events,
+    logTail: tailLog(session.runtimeStatus?.logPath)
+  };
+}
+
+function tailLog(logPath: string | undefined, maxLines = 12): string[] {
+  if (!logPath || !fs.existsSync(logPath)) {
+    return [];
+  }
+  const lines = fs
+    .readFileSync(logPath, "utf8")
+    .split("\n")
+    .map((line) => line.trimEnd())
+    .filter(Boolean);
+  return lines.slice(-maxLines);
+}
+
+function formatDebug(value: unknown): string {
+  try {
+    return JSON.stringify(value, null, 2);
+  } catch {
+    return String(value);
+  }
 }
 
 export function implementOutput(summary = "implemented"): Record<string, unknown> {
