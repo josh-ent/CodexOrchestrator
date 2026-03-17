@@ -4,15 +4,23 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import process from "node:process";
+import { loadConfig } from "../src/config.js";
+import { OrchestratorHttpServer } from "../src/http.js";
 import { createOrchestrator } from "../src/orchestrator.js";
 
 export type TestOrchestrator = Awaited<ReturnType<typeof createOrchestrator>>;
+export type TestServerHarness = {
+  orchestrator: TestOrchestrator;
+  server: OrchestratorHttpServer;
+  baseUrl: string;
+};
 
 export function writeCanon(root: string): void {
   fs.writeFileSync(path.join(root, "MISSION.md"), "# Mission\n");
   fs.writeFileSync(path.join(root, "PLAN.md"), "# Plan\n");
   fs.writeFileSync(path.join(root, "DECISIONS.md"), "# Decisions\n");
   fs.writeFileSync(path.join(root, "ARCHITECTURE.md"), "# Architecture\n");
+  fs.writeFileSync(path.join(root, "GLOSSARY.md"), "# Glossary\n");
 }
 
 export function initGitRepo(repoPath: string): void {
@@ -132,6 +140,20 @@ export function assertUnlockedTree(root: string): void {
 
 export function assertArtifactsReleased(root: string): void {
   assertUnlockedTree(root);
+}
+
+export async function startServerHarness(root: string): Promise<TestServerHarness> {
+  const orchestrator = await createOrchestrator(root);
+  const config = loadConfig(root);
+  const server = new OrchestratorHttpServer(orchestrator, config.daemonHost, 0);
+  await server.start();
+  const address = server.address();
+  assert.ok(address);
+  return {
+    orchestrator,
+    server,
+    baseUrl: `http://${config.daemonHost}:${address!.port}`
+  };
 }
 
 export async function pump(orchestrator: TestOrchestrator): Promise<void> {

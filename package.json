@@ -11,13 +11,16 @@
     "cli": "node dist/src/cli.js",
     "mcp-server": "node dist/src/mcp-server.js",
     "test": "node --test dist/tests/**/*.test.js",
-    "test:src": "node --test --experimental-strip-types tests/**/*.test.ts"
+    "test:src": "node --test --experimental-strip-types tests/**/*.test.ts",
+    "test:ui": "node --test dist/tests/ui.test.js",
+    "test:live": "ORCHESTRATOR_RUN_LIVE_CLI_TESTS=1 node --test --test-concurrency=1 dist/tests/live-codex.test.js"
   },
   "engines": {
     "node": ">=24.0.0"
   },
   "devDependencies": {
     "@types/node": "^24.5.2",
+    "playwright": "^1.58.2",
     "typescript": "^5.9.2"
   }
 }

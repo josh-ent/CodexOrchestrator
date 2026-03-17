@@ -22,12 +22,26 @@ import {
 import { chooseNextTask, getSchedulerStatus } from "./scheduler.js";
 import { buildWorkerPrompt } from "./worker-prompt.js";
 import type {
+  AutonomyStateRecord,
   CanonIndex,
+  CreateDecisionPointInput,
+  CreateIntakeInput,
+  CreatePlanInput,
+  CreatePlanRevisionInput,
   CreateTaskInput,
+  DecisionPointRecord,
+  ExecutionTrancheRecord,
+  InstructionBundleRecord,
+  IntakeRecord,
+  MakeItSoInput,
   MergeBatchRecord,
   ObjectionRecord,
+  PauseAutonomyInput,
+  PlanRecord,
+  PlanRevisionRecord,
   ProposalRecord,
   RepoLockRecord,
+  ResolveDecisionPointInput,
   ResolveObjectionInput,
   ReviewReportRecord,
   ReviewWorkerResult,
@@ -40,6 +54,7 @@ import type {
 } from "./types.js";
 import { readSessionStatus, readWorkerResult, runtimePaths, sessionHostLaunchArgs, type RuntimePaths } from "./worker-runtime.js";
 import { createId, hashText, nowIso, overlapScore, unique } from "./util.js";
+import { buildInstructionBundle, detectDoctrineTensions } from "./instructions.js";
 
 interface RunningProcess {
   child: ChildProcess;
@@ -199,6 +214,9 @@ export class Orchestrator {
       urgent: input.urgent ?? false,
       parentTaskId: input.parentTaskId ?? null,
       proposalId: input.proposalId ?? null,
+      planId: input.planId ?? null,
+      planRevisionId: input.planRevisionId ?? null,
+      trancheId: input.trancheId ?? null,
       workerPid: null,
       worktreePath: null,
       sessionId: null,
@@ -215,6 +233,8 @@ export class Orchestrator {
       refreshCount: 0,
       canonVersionsSeen: this.versionMap(canonIndex),
       objectionState: "none",
+      instructionBundleId: null,
+      blockingDecisionIds: [],
       requiredVerification: input.requiredVerification ?? [],
       contextData: input.contextData ?? {},
       output: null,
@@ -223,6 +243,15 @@ export class Orchestrator {
       terminalReason: null
     };
     this.db.insertTask(task);
+    if (task.trancheId) {
+      const tranche = this.db.getExecutionTranche(task.trancheId);
+      if (tranche) {
+        tranche.taskId = task.id;
+        tranche.state = "queued";
+        tranche.updatedAt = nowIso();
+        this.db.updateExecutionTranche(tranche);
+      }
+    }
     this.recordTaskEvent(task.id, "queued", { type: task.type, priority: task.priority, urgent: task.urgent });
     return task;
   }
@@ -233,6 +262,56 @@ export class Orchestrator {
 
   getTask(taskId: string): TaskRecord | null {
     return this.db.getTask(taskId);
+  }
+
+  listIntakes(): IntakeRecord[] {
+    return this.db.listIntakes();
+  }
+
+  getIntake(intakeId: string): IntakeRecord | null {
+    return this.db.getIntake(intakeId);
+  }
+
+  listPlans(): PlanRecord[] {
+    return this.db.listPlans();
+  }
+
+  getPlan(planId: string): Record<string, unknown> | null {
+    const plan = this.db.getPlan(planId);
+    if (!plan) {
+      return null;
+    }
+    const revisions = this.db.listPlanRevisions(planId);
+    const currentRevision = plan.currentRevisionId ? this.db.getPlanRevision(plan.currentRevisionId) : null;
+    return {
+      plan,
+      intake: this.db.getIntake(plan.intakeId),
+      currentRevision,
+      revisions,
+      tranches: this.db.listExecutionTranches(planId, plan.currentRevisionId ?? undefined),
+      decisionPoints: this.db.listDecisionPoints(planId),
+      tokenTotals: this.getPlanTokenTotals(planId)
+    };
+  }
+
+  listDecisionPoints(planId?: string): DecisionPointRecord[] {
+    return this.db.listDecisionPoints(planId);
+  }
+
+  getDecisionPoint(decisionPointId: string): DecisionPointRecord | null {
+    return this.db.getDecisionPoint(decisionPointId);
+  }
+
+  getInstructionBundle(bundleId: string): InstructionBundleRecord | null {
+    return this.db.getInstructionBundle(bundleId);
+  }
+
+  listInstructionBundles(taskId?: string, planId?: string): InstructionBundleRecord[] {
+    return this.db.listInstructionBundles(taskId, planId);
+  }
+
+  getAutonomyState(): AutonomyStateRecord {
+    return this.db.getAutonomyState();
   }
 
   listProposals(): ProposalRecord[] {
@@ -286,6 +365,10 @@ export class Orchestrator {
       sessionId: task.sessionId,
       sessionMode: task.sessionMode,
       sessionState: task.sessionState,
+      planId: task.planId,
+      planRevisionId: task.planRevisionId,
+      trancheId: task.trancheId,
+      instructionBundleId: task.instructionBundleId,
       resumeParentSessionId: task.resumeParentSessionId,
       lastCheckpointAt: task.lastCheckpointAt,
       lastSeenPid: task.lastSeenPid,
@@ -309,6 +392,222 @@ export class Orchestrator {
         sessionId: task.sessionId
       }))
     };
+  }
+
+  buildManagerInstructionBundle(repoPath: string): InstructionBundleRecord {
+    const normalizedRepoPath = this.normalizeRepoPath(repoPath);
+    this.ensureRepoAllowed(normalizedRepoPath);
+    return buildInstructionBundle({
+      orchestratorRepoPath: this.repoRoot,
+      repoPath: normalizedRepoPath,
+      role: "manager",
+      taskContext: ["Use this bundle as the management baseline for planning, decomposition, review, and intervention."]
+    });
+  }
+
+  async createIntake(input: CreateIntakeInput): Promise<IntakeRecord> {
+    const repoPath = this.normalizeRepoPath(input.repoPath);
+    this.ensureRepoAllowed(repoPath);
+    await ensureGitRepo(repoPath);
+    const now = nowIso();
+    const intake: IntakeRecord = {
+      id: createId("intake"),
+      repoPath,
+      brief: input.brief,
+      createdAt: now,
+      updatedAt: now
+    };
+    this.db.insertIntake(intake);
+    const autonomy = this.db.getAutonomyState();
+    if (autonomy.mode === "manual" && autonomy.status === "idle") {
+      this.db.upsertAutonomyState({ ...autonomy, status: "planning", updatedAt: now });
+    }
+    return intake;
+  }
+
+  async createPlan(input: CreatePlanInput): Promise<Record<string, unknown>> {
+    const intake = this.requireIntake(input.intakeId);
+    const now = nowIso();
+    const plan: PlanRecord = {
+      id: createId("plan"),
+      intakeId: intake.id,
+      repoPath: this.normalizeRepoPath(input.repoPath ?? intake.repoPath),
+      goal: input.goal,
+      state: "draft",
+      currentRevisionId: null,
+      approvedRevisionId: null,
+      createdAt: now,
+      updatedAt: now
+    };
+    this.db.insertPlan(plan);
+    const revision = this.createPlanRevisionRecord(plan, 1, input);
+    this.db.insertPlanRevision(revision);
+    plan.currentRevisionId = revision.id;
+    plan.updatedAt = nowIso();
+    this.db.updatePlan(plan);
+    this.replaceRevisionTranches(plan, revision, input.tranches ?? []);
+    this.createRevisionDecisionPoints(plan, revision, input.decisionPoints ?? []);
+    this.createDoctrineDecisionPoints(plan, revision);
+    return this.getPlan(plan.id)!;
+  }
+
+  async createPlanRevision(planId: string, input: CreatePlanRevisionInput): Promise<Record<string, unknown>> {
+    const plan = this.requirePlan(planId);
+    const revisionNumber = this.db.listPlanRevisions(planId).length + 1;
+    const revision = this.createPlanRevisionRecord(plan, revisionNumber, input);
+    this.db.insertPlanRevision(revision);
+    plan.currentRevisionId = revision.id;
+    plan.updatedAt = nowIso();
+    if (plan.state === "approved") {
+      plan.state = "draft";
+      plan.approvedRevisionId = null;
+    }
+    this.db.updatePlan(plan);
+    this.replaceRevisionTranches(plan, revision, input.tranches ?? []);
+    this.createRevisionDecisionPoints(plan, revision, input.decisionPoints ?? []);
+    this.createDoctrineDecisionPoints(plan, revision);
+    return this.getPlan(plan.id)!;
+  }
+
+  async createDecisionPoint(planId: string, input: CreateDecisionPointInput): Promise<DecisionPointRecord> {
+    const plan = this.requirePlan(planId);
+    const decision: DecisionPointRecord = {
+      id: createId("decision"),
+      planId: plan.id,
+      planRevisionId: input.planRevisionId ?? plan.currentRevisionId,
+      relatedTaskId: input.relatedTaskId ?? null,
+      relatedTrancheId: input.relatedTrancheId ?? null,
+      question: input.question,
+      rationale: input.rationale,
+      recommendation: input.recommendation ?? "",
+      alternatives: input.alternatives ?? [],
+      affectedScope: input.affectedScope ?? [],
+      blocking: input.blocking ?? false,
+      status: "open",
+      disposition: null,
+      createdAt: nowIso(),
+      updatedAt: nowIso()
+    };
+    this.db.insertDecisionPoint(decision);
+    return decision;
+  }
+
+  async makeItSo(planId: string, input: MakeItSoInput = {}): Promise<Record<string, unknown>> {
+    const plan = this.requirePlan(planId);
+    const revision = this.requirePlanRevision(input.revisionId ?? plan.currentRevisionId ?? "");
+    if (revision.planId !== plan.id) {
+      throw new Error(`Plan revision ${revision.id} does not belong to plan ${plan.id}`);
+    }
+    plan.state = "executing";
+    plan.currentRevisionId = revision.id;
+    plan.approvedRevisionId = revision.id;
+    plan.updatedAt = nowIso();
+    this.db.updatePlan(plan);
+    revision.approvedAt = nowIso();
+    this.db.updatePlanRevision(revision);
+    this.db.upsertAutonomyState({
+      mode: "autonomous",
+      status: "executing",
+      planId: plan.id,
+      planRevisionId: revision.id,
+      pausedReason: null,
+      createdAt: this.db.getAutonomyState().createdAt,
+      updatedAt: nowIso()
+    });
+    for (const tranche of this.db.listExecutionTranches(plan.id, revision.id)) {
+      if (this.hasOpenBlockingDecision(plan.id, tranche.id)) {
+        tranche.state = "blocked";
+      } else if (tranche.state === "blocked" || tranche.state === "planned") {
+        tranche.state = "planned";
+      }
+      tranche.updatedAt = nowIso();
+      this.db.updateExecutionTranche(tranche);
+    }
+    return this.getPlan(plan.id)!;
+  }
+
+  async pauseAutonomy(input: PauseAutonomyInput = {}): Promise<AutonomyStateRecord> {
+    const current = this.db.getAutonomyState();
+    const next: AutonomyStateRecord = {
+      ...current,
+      status: current.planId ? "paused" : "idle",
+      pausedReason: input.reason ?? "Paused by manager",
+      updatedAt: nowIso()
+    };
+    this.db.upsertAutonomyState(next);
+    const plan = current.planId ? this.db.getPlan(current.planId) : null;
+    if (plan && plan.state === "executing") {
+      plan.state = "paused";
+      plan.updatedAt = nowIso();
+      this.db.updatePlan(plan);
+    }
+    return next;
+  }
+
+  async resumeAutonomy(): Promise<AutonomyStateRecord> {
+    const current = this.db.getAutonomyState();
+    if (!current.planId || !current.planRevisionId) {
+      throw new Error("No autonomous plan is available to resume");
+    }
+    const next: AutonomyStateRecord = {
+      ...current,
+      mode: "autonomous",
+      status: "executing",
+      pausedReason: null,
+      updatedAt: nowIso()
+    };
+    this.db.upsertAutonomyState(next);
+    const plan = this.requirePlan(current.planId);
+    if (plan.state !== "completed") {
+      plan.state = "executing";
+      plan.updatedAt = nowIso();
+      this.db.updatePlan(plan);
+    }
+    return next;
+  }
+
+  async resolveDecisionPoint(decisionPointId: string, input: ResolveDecisionPointInput): Promise<DecisionPointRecord> {
+    const decision = this.requireDecisionPoint(decisionPointId);
+    if (decision.status !== "open") {
+      throw new Error(`Decision point ${decisionPointId} is already closed`);
+    }
+    decision.status = "resolved";
+    decision.disposition = input.disposition;
+    decision.updatedAt = nowIso();
+    this.db.updateDecisionPoint(decision);
+
+    if (input.reopenAffectedWork !== false && decision.relatedTrancheId) {
+      const tranche = this.requireExecutionTranche(decision.relatedTrancheId);
+      if (tranche.state === "blocked" || tranche.state === "failed") {
+        tranche.state = "planned";
+        tranche.updatedAt = nowIso();
+        this.db.updateExecutionTranche(tranche);
+      }
+    }
+    if (decision.relatedTaskId) {
+      const task = this.requireTask(decision.relatedTaskId);
+      task.blockingDecisionIds = task.blockingDecisionIds.filter((value) => value !== decision.id);
+      if (task.state === "waiting" && task.objectionState === "none") {
+        task.state = "queued";
+        task.sessionState = task.sessionId ? "idle" : task.sessionState;
+        task.terminalReason = null;
+      }
+      task.updatedAt = nowIso();
+      this.db.updateTask(task);
+    }
+
+    const autonomy = this.db.getAutonomyState();
+    if (
+      autonomy.mode === "autonomous" &&
+      autonomy.status === "paused" &&
+      autonomy.planId === decision.planId &&
+      /decision point/i.test(autonomy.pausedReason ?? "") &&
+      !this.hasOpenBlockingDecision(decision.planId, null) &&
+      (!decision.relatedTrancheId || !this.hasOpenBlockingDecision(decision.planId, decision.relatedTrancheId))
+    ) {
+      await this.resumeAutonomy();
+    }
+    return decision;
   }
 
   async cancelTask(taskId: string): Promise<TaskRecord> {
@@ -352,12 +651,20 @@ export class Orchestrator {
     this.db.updateObjection(objection);
     this.recordTaskEvent(objection.taskId, "objection_resolved", { objectionId, managerDisposition: input.managerDisposition });
 
+    for (const decision of this.db.listDecisionPoints().filter((item) => item.relatedTaskId === objection.taskId && item.status === "open")) {
+      decision.status = "resolved";
+      decision.disposition = input.managerDisposition;
+      decision.updatedAt = nowIso();
+      this.db.updateDecisionPoint(decision);
+    }
+
     if (input.reopenTask) {
       const task = this.requireTask(objection.taskId);
       task.state = "queued";
       task.sessionMode = task.sessionId ? "resume" : "bootstrap";
       task.sessionState = "idle";
       task.objectionState = "none";
+      task.blockingDecisionIds = [];
       task.terminalReason = null;
       task.updatedAt = nowIso();
       this.db.updateTask(task);
@@ -431,6 +738,8 @@ export class Orchestrator {
     this.db.upsertCanonVersions(Object.values(canonIndex.docs));
     await this.pollActiveTasks();
     this.flagOverdueObjections();
+    await this.applyBudgetGuards();
+    await this.maybeAdvanceAutonomousPlan();
     await this.maybeQueueReadyMergeTasks();
     const decision = chooseNextTask(this.db.listTasks(), this.config.normalCapacity, this.config.urgentCapacity);
     if (decision.task) {
@@ -487,7 +796,11 @@ export class Orchestrator {
     this.db.updateTask(task);
 
     const runtime = this.runtimePaths(task.id);
-    const prompt = this.buildPrompt(task, runtime.eventPath);
+    const bundle = this.buildTaskInstructionBundle(task);
+    task.instructionBundleId = bundle.id;
+    this.db.insertInstructionBundle(bundle);
+    this.db.updateTask(task);
+    const prompt = this.buildPrompt(task, bundle, runtime.eventPath);
     fs.mkdirSync(path.dirname(runtime.promptPath), { recursive: true });
     fs.writeFileSync(runtime.promptPath, prompt);
     if (task.sessionMode !== "resume") {
@@ -610,6 +923,9 @@ export class Orchestrator {
       const proposal: ProposalRecord = {
         id: createId("proposal"),
         sourceTaskId: task.id,
+        planId: task.planId,
+        planRevisionId: task.planRevisionId,
+        trancheId: task.trancheId,
         repoPath: task.repoPath,
         taskRef: task.taskRef,
         headCommit: task.headCommit,
@@ -626,6 +942,7 @@ export class Orchestrator {
       this.db.insertProposal(proposal);
       this.db.updateTask(task);
       this.recordTaskEvent(task.id, "proposal_created", { proposalId: proposal.id, taskRef: proposal.taskRef, headCommit: proposal.headCommit });
+      await this.maybeCreateAutonomousReviewTask(task, proposal);
       return;
     }
 
@@ -652,6 +969,7 @@ export class Orchestrator {
       };
       this.db.insertReviewReport(report);
       this.recordTaskEvent(task.id, "review_report_created", { proposalId, reviewId: report.id, verdict: report.verdict });
+      await this.maybeAdvanceAutonomousReview(task, report);
       return;
     }
 
@@ -737,8 +1055,7 @@ export class Orchestrator {
     return worktreePath;
   }
 
-  private buildPrompt(task: TaskRecord, eventPath: string): string {
-    const bundle = this.canon.buildPromptBundle();
+  private buildPrompt(task: TaskRecord, bundle: InstructionBundleRecord, eventPath: string): string {
     const proposal = task.proposalId ? this.db.getProposal(task.proposalId) : null;
     const batch = task.type === "merge" ? this.db.getMergeBatch(String(task.contextData.batchId ?? "")) : null;
     return buildWorkerPrompt({ task, bundle, proposal, batch, eventPath });
@@ -817,12 +1134,29 @@ export class Orchestrator {
         continue;
       }
 
+      const policy = this.getBatchExecutionPolicy(batch);
+      if (policy && !policy.allowMergeApply) {
+        this.createBlockingDecisionIfMissing({
+          planId: this.firstPlanIdForBatch(batch),
+          planRevisionId: this.firstPlanRevisionIdForBatch(batch),
+          relatedTrancheId: this.firstTrancheIdForBatch(batch),
+          question: `Merge apply is disabled for batch ${batch.id}`,
+          rationale: "The approved execution policy for this plan revision disallows merge/apply without human intervention.",
+          recommendation: "Review the plan policy and resolve this decision before merging.",
+          affectedScope: batch.proposalIds
+        });
+        batch.state = "waiting";
+        batch.updatedAt = nowIso();
+        this.db.updateMergeBatch(batch);
+        continue;
+      }
+
       batch.state = "ready";
       batch.updatedAt = nowIso();
       const mainBranch = await getCurrentBranch(batch.repoPath);
       batch.targetHead = await getHeadCommit(batch.repoPath, mainBranch);
       this.db.updateMergeBatch(batch);
-      await this.createTask({
+      const mergeTaskInput: CreateTaskInput = {
         type: "merge",
         repoPath: batch.repoPath,
         goal: `Merge batch ${batch.id}`,
@@ -832,7 +1166,20 @@ export class Orchestrator {
         urgent: batch.triggerReason === "priority_override",
         requiredVerification: [],
         contextData: { batchId: batch.id, proposalRefs: batch.proposalRefs }
-      });
+      };
+      const batchPlanId = this.firstPlanIdForBatch(batch);
+      const batchPlanRevisionId = this.firstPlanRevisionIdForBatch(batch);
+      const batchTrancheId = this.firstTrancheIdForBatch(batch);
+      if (batchPlanId) {
+        mergeTaskInput.planId = batchPlanId;
+      }
+      if (batchPlanRevisionId) {
+        mergeTaskInput.planRevisionId = batchPlanRevisionId;
+      }
+      if (batchTrancheId) {
+        mergeTaskInput.trancheId = batchTrancheId;
+      }
+      await this.createTask(mergeTaskInput);
       batch.state = "verifying";
       batch.updatedAt = nowIso();
       this.db.updateMergeBatch(batch);
@@ -946,6 +1293,21 @@ export class Orchestrator {
     task.sessionState = "paused";
     task.objectionState = "formal_objection";
     task.terminalReason = "Paused for formal objection";
+    if (task.planId) {
+      const decision = this.createBlockingDecisionIfMissing({
+        planId: task.planId,
+        planRevisionId: task.planRevisionId,
+        relatedTaskId: task.id,
+        relatedTrancheId: task.trancheId,
+        question: sanitized.summary || `Formal objection for task ${task.id}`,
+        rationale: sanitized.rationale || sanitized.why_current_direction_is_wrong,
+        recommendation: sanitized.proposed_alternative || "Reassess the requested direction before continuing.",
+        affectedScope: sanitized.affected_scope
+      });
+      if (decision && !task.blockingDecisionIds.includes(decision.id)) {
+        task.blockingDecisionIds = [...task.blockingDecisionIds, decision.id];
+      }
+    }
     task.updatedAt = nowIso();
     this.db.updateTask(task);
     this.recordTaskEvent(task.id, "formal_objection", { objectionId: objection.id, source });
@@ -991,6 +1353,534 @@ export class Orchestrator {
       this.db.updateTask(task);
       this.recordTaskEvent(task.id, overdue ? "objection_overdue" : "objection_current", { objectionId: objection.id });
     }
+  }
+
+  private createPlanRevisionRecord(
+    plan: PlanRecord,
+    revisionNumber: number,
+    input: CreatePlanInput | CreatePlanRevisionInput
+  ): PlanRevisionRecord {
+    return {
+      id: createId("plan_revision"),
+      planId: plan.id,
+      revisionNumber,
+      summary: input.summary ?? plan.goal,
+      goal: input.goal ?? plan.goal,
+      successCriteria: input.successCriteria ?? [],
+      scopeBoundaries: input.scopeBoundaries ?? [],
+      assumptions: input.assumptions ?? [],
+      architectureDirection: input.architectureDirection ?? "",
+      risks: input.risks ?? [],
+      acceptanceChecks: input.acceptanceChecks ?? [],
+      budgetPolicy: this.normalizeBudgetPolicy(input.budgetPolicy),
+      executionPolicy: this.normalizeExecutionPolicy(plan.repoPath, input.executionPolicy),
+      createdAt: nowIso(),
+      approvedAt: null
+    };
+  }
+
+  private replaceRevisionTranches(plan: PlanRecord, revision: PlanRevisionRecord, trancheInputs: CreatePlanInput["tranches"] = []): void {
+    for (const [position, trancheInput] of trancheInputs.entries()) {
+      const tranche: ExecutionTrancheRecord = {
+        id: createId("tranche"),
+        planId: plan.id,
+        planRevisionId: revision.id,
+        position,
+        repoPath: this.normalizeRepoPath(trancheInput.repoPath ?? plan.repoPath),
+        title: trancheInput.title,
+        goal: trancheInput.goal,
+        instructions: trancheInput.instructions ?? "",
+        fileScope: trancheInput.fileScope ?? [],
+        requiredVerification: trancheInput.requiredVerification ?? [],
+        priority: trancheInput.priority ?? 0,
+        urgent: trancheInput.urgent ?? false,
+        state: "planned",
+        taskId: null,
+        createdAt: nowIso(),
+        updatedAt: nowIso()
+      };
+      this.db.insertExecutionTranche(tranche);
+    }
+  }
+
+  private createRevisionDecisionPoints(plan: PlanRecord, revision: PlanRevisionRecord, inputs: CreateDecisionPointInput[]): void {
+    for (const input of inputs) {
+      const decision: DecisionPointRecord = {
+        id: createId("decision"),
+        planId: plan.id,
+        planRevisionId: input.planRevisionId ?? revision.id,
+        relatedTaskId: input.relatedTaskId ?? null,
+        relatedTrancheId: input.relatedTrancheId ?? null,
+        question: input.question,
+        rationale: input.rationale,
+        recommendation: input.recommendation ?? "",
+        alternatives: input.alternatives ?? [],
+        affectedScope: input.affectedScope ?? [],
+        blocking: input.blocking ?? false,
+        status: "open",
+        disposition: null,
+        createdAt: nowIso(),
+        updatedAt: nowIso()
+      };
+      this.db.insertDecisionPoint(decision);
+    }
+  }
+
+  private createDoctrineDecisionPoints(plan: PlanRecord, revision: PlanRevisionRecord): void {
+    const targetAgentsPath = path.join(plan.repoPath, "AGENTS.md");
+    const targetAgents = fs.existsSync(targetAgentsPath) ? fs.readFileSync(targetAgentsPath, "utf8") : null;
+    for (const tension of detectDoctrineTensions(targetAgents)) {
+      this.createNonBlockingDecisionIfMissing({
+        planId: plan.id,
+        planRevisionId: revision.id,
+        question: "Review instruction tension between platform doctrine and target-repo instructions",
+        rationale: tension,
+        recommendation: "Decide whether the target repo requires an exception or whether the simpler platform doctrine should lead.",
+        affectedScope: ["instruction_bundle", "AGENTS.md"]
+      });
+    }
+  }
+
+  private normalizeBudgetPolicy(policy: Partial<PlanRevisionRecord["budgetPolicy"]> | undefined): PlanRevisionRecord["budgetPolicy"] {
+    return {
+      planBudgetTokens: policy?.planBudgetTokens ?? null,
+      taskBudgetTokens: policy?.taskBudgetTokens ?? null,
+      softWarningRatio: policy?.softWarningRatio ?? 0.8
+    };
+  }
+
+  private normalizeExecutionPolicy(repoPath: string, policy: Partial<PlanRevisionRecord["executionPolicy"]> | undefined): PlanRevisionRecord["executionPolicy"] {
+    return {
+      allowMergeApply: policy?.allowMergeApply ?? true,
+      allowExternalTools: policy?.allowExternalTools ?? true,
+      allowNetwork: policy?.allowNetwork ?? true,
+      repoScope: policy?.repoScope?.length ? policy.repoScope : [repoPath]
+    };
+  }
+
+  private buildTaskInstructionBundle(task: TaskRecord): InstructionBundleRecord {
+    const proposal = task.proposalId ? this.db.getProposal(task.proposalId) : null;
+    const batch = task.type === "merge" ? this.db.getMergeBatch(String(task.contextData.batchId ?? "")) : null;
+    const contextLines = [
+      `Task ID: ${task.id}`,
+      `Task goal: ${task.goal}`,
+      `Task type: ${task.type}`,
+      `Plan ID: ${task.planId ?? "(none)"}`,
+      `Plan revision: ${task.planRevisionId ?? "(none)"}`,
+      `Tranche ID: ${task.trancheId ?? "(none)"}`,
+      `Proposal ID: ${proposal?.id ?? "(none)"}`,
+      `Merge batch ID: ${batch?.id ?? "(none)"}`
+    ];
+    return buildInstructionBundle({
+      orchestratorRepoPath: this.repoRoot,
+      repoPath: task.repoPath,
+      role: task.type,
+      taskId: task.id,
+      planId: task.planId,
+      planRevisionId: task.planRevisionId,
+      taskContext: contextLines
+    });
+  }
+
+  private async maybeAdvanceAutonomousPlan(): Promise<void> {
+    const autonomy = this.db.getAutonomyState();
+    if (autonomy.mode !== "autonomous" || autonomy.status !== "executing" || !autonomy.planId || !autonomy.planRevisionId) {
+      return;
+    }
+
+    const plan = this.requirePlan(autonomy.planId);
+    const revision = this.requirePlanRevision(autonomy.planRevisionId);
+    const tranches = this.db.listExecutionTranches(plan.id, revision.id);
+
+    if (this.hasOpenBlockingDecision(plan.id, null)) {
+      await this.pauseAutonomy({ reason: "Waiting on blocking decision point" });
+      return;
+    }
+
+    for (const tranche of tranches) {
+      this.syncTrancheState(tranche);
+    }
+
+    const currentTranche = this.db
+      .listExecutionTranches(plan.id, revision.id)
+      .find((tranche) => !["completed", "cancelled"].includes(tranche.state));
+
+    if (currentTranche) {
+      if (this.hasOpenBlockingDecision(plan.id, currentTranche.id) || currentTranche.state === "blocked") {
+        await this.pauseAutonomy({ reason: "Waiting on tranche decision point" });
+        return;
+      }
+      if (currentTranche.state === "planned" && !currentTranche.taskId) {
+        const task = await this.createTask({
+          type: "implement",
+          repoPath: currentTranche.repoPath,
+          goal: currentTranche.goal,
+          instructions: currentTranche.instructions,
+          fileScope: currentTranche.fileScope,
+          requiredVerification: currentTranche.requiredVerification,
+          priority: currentTranche.priority,
+          urgent: currentTranche.urgent,
+          planId: plan.id,
+          planRevisionId: revision.id,
+          trancheId: currentTranche.id,
+          contextData: { autonomous: true }
+        });
+        currentTranche.taskId = task.id;
+        currentTranche.state = "queued";
+        currentTranche.updatedAt = nowIso();
+        this.db.updateExecutionTranche(currentTranche);
+      }
+    }
+
+    const refreshedTranches = this.db.listExecutionTranches(plan.id, revision.id);
+    const allCompleted = refreshedTranches.length > 0 && refreshedTranches.every((tranche) => tranche.state === "completed");
+    const noActivePlanTasks = this.db
+      .listTasks()
+      .filter((task) => task.planId === plan.id && ["queued", "running", "waiting"].includes(task.state)).length === 0;
+    const noPendingPlanProposals = this.db
+      .listProposals()
+      .filter((proposal) => proposal.planId === plan.id && proposal.state !== "applied" && proposal.state !== "rejected").length === 0;
+
+    if (allCompleted && noActivePlanTasks && noPendingPlanProposals) {
+      plan.state = "completed";
+      plan.updatedAt = nowIso();
+      this.db.updatePlan(plan);
+      this.db.upsertAutonomyState({
+        ...autonomy,
+        status: "completed",
+        pausedReason: null,
+        updatedAt: nowIso()
+      });
+    }
+  }
+
+  private syncTrancheState(tranche: ExecutionTrancheRecord): void {
+    if (!tranche.taskId) {
+      tranche.state = this.hasOpenBlockingDecision(tranche.planId, tranche.id) ? "blocked" : tranche.state;
+      tranche.updatedAt = nowIso();
+      this.db.updateExecutionTranche(tranche);
+      return;
+    }
+
+    const task = this.db.getTask(tranche.taskId);
+    if (!task) {
+      tranche.taskId = null;
+      tranche.state = this.hasOpenBlockingDecision(tranche.planId, tranche.id) ? "blocked" : "planned";
+      tranche.updatedAt = nowIso();
+      this.db.updateExecutionTranche(tranche);
+      return;
+    }
+
+    if (this.hasOpenBlockingDecision(tranche.planId, tranche.id)) {
+      tranche.state = "blocked";
+    } else if (task.state === "queued") {
+      tranche.state = "queued";
+    } else if (["running", "waiting"].includes(task.state)) {
+      tranche.state = task.state === "waiting" ? "blocked" : "running";
+    } else if (task.state === "failed" || task.state === "stale" || task.state === "cancelled") {
+      tranche.state = "failed";
+    } else if (task.proposalId) {
+      const proposal = this.requireProposal(task.proposalId);
+      if (proposal.state === "applied") {
+        tranche.state = "completed";
+      } else if (proposal.state === "conflicted") {
+        tranche.state = "blocked";
+      } else {
+        tranche.state = "running";
+      }
+    }
+
+    tranche.updatedAt = nowIso();
+    this.db.updateExecutionTranche(tranche);
+  }
+
+  private async maybeCreateAutonomousReviewTask(task: TaskRecord, proposal: ProposalRecord): Promise<void> {
+    if (!this.isAutonomousTask(task)) {
+      return;
+    }
+    const existing = this.db
+      .listTasks()
+      .find((candidate) => candidate.type === "review" && candidate.proposalId === proposal.id && ["queued", "running", "waiting", "succeeded"].includes(candidate.state));
+    if (existing) {
+      return;
+    }
+    const reviewTaskInput: CreateTaskInput = {
+      type: "review",
+      repoPath: proposal.repoPath,
+      goal: `Review tranche proposal ${proposal.id}`,
+      instructions: "Review this proposal for correctness, unnecessary complexity, duplication, structural honesty, and glossary alignment.",
+      proposalId: proposal.id,
+      parentTaskId: task.id,
+      contextData: { autonomous: true }
+    };
+    if (task.planId) {
+      reviewTaskInput.planId = task.planId;
+    }
+    if (task.planRevisionId) {
+      reviewTaskInput.planRevisionId = task.planRevisionId;
+    }
+    if (task.trancheId) {
+      reviewTaskInput.trancheId = task.trancheId;
+    }
+    await this.createTask(reviewTaskInput);
+  }
+
+  private async maybeAdvanceAutonomousReview(task: TaskRecord, report: ReviewReportRecord): Promise<void> {
+    if (!this.isAutonomousTask(task)) {
+      return;
+    }
+    const proposal = this.requireProposal(report.proposalId);
+    if (report.verdict === "approve" && report.blockingIssues.length === 0) {
+      if (proposal.approvalStatus === "pending") {
+        await this.approveProposal(proposal.id);
+      }
+      return;
+    }
+
+    const decision = this.createBlockingDecisionIfMissing({
+      planId: task.planId,
+      planRevisionId: task.planRevisionId,
+      relatedTaskId: task.id,
+      relatedTrancheId: task.trancheId,
+      question: `Review blocked proposal ${proposal.id}`,
+      rationale: report.blockingIssues.join(" | ") || `Review verdict was ${report.verdict}`,
+      recommendation: report.recommendedFollowup.join(" | ") || "Adjust the tranche plan or implementation before continuing.",
+      affectedScope: proposal.changedFiles
+    });
+    if (decision) {
+      const currentTask = this.requireTask(task.id);
+      if (!currentTask.blockingDecisionIds.includes(decision.id)) {
+        currentTask.blockingDecisionIds = [...currentTask.blockingDecisionIds, decision.id];
+        currentTask.updatedAt = nowIso();
+        this.db.updateTask(currentTask);
+      }
+    }
+    if (task.trancheId) {
+      const tranche = this.requireExecutionTranche(task.trancheId);
+      tranche.state = "blocked";
+      tranche.updatedAt = nowIso();
+      this.db.updateExecutionTranche(tranche);
+    }
+  }
+
+  private async applyBudgetGuards(): Promise<void> {
+    const autonomy = this.db.getAutonomyState();
+    if (!autonomy.planId || !autonomy.planRevisionId) {
+      return;
+    }
+    const revision = this.requirePlanRevision(autonomy.planRevisionId);
+    const planTasks = this.db.listTasks().filter((task) => task.planId === autonomy.planId);
+    const totalPlanTokens = planTasks.reduce((sum, task) => sum + task.totalTokens, 0);
+    const taskBudget = revision.budgetPolicy.taskBudgetTokens;
+    const planBudget = revision.budgetPolicy.planBudgetTokens;
+    const softRatio = revision.budgetPolicy.softWarningRatio;
+
+    for (const task of planTasks) {
+      if (taskBudget && task.totalTokens >= Math.floor(taskBudget * softRatio)) {
+        this.createNonBlockingDecisionIfMissing({
+          planId: task.planId,
+          planRevisionId: task.planRevisionId,
+          relatedTaskId: task.id,
+          relatedTrancheId: task.trancheId,
+          question: `Task ${task.id} is nearing its token budget`,
+          rationale: `Task has consumed ${task.totalTokens} tokens against a budget of ${taskBudget}.`,
+          recommendation: "Review whether to narrow scope or increase the task budget.",
+          affectedScope: task.fileScope
+        });
+      }
+      if (taskBudget && task.totalTokens > taskBudget) {
+        this.createBlockingDecisionIfMissing({
+          planId: task.planId,
+          planRevisionId: task.planRevisionId,
+          relatedTaskId: task.id,
+          relatedTrancheId: task.trancheId,
+          question: `Task ${task.id} exceeded its token budget`,
+          rationale: `Task consumed ${task.totalTokens} tokens against a hard limit of ${taskBudget}.`,
+          recommendation: "Resolve this decision before allowing further autonomous work in this tranche.",
+          affectedScope: task.fileScope
+        });
+        if (autonomy.status === "executing") {
+          await this.pauseAutonomy({ reason: "Task budget exceeded" });
+          return;
+        }
+      }
+    }
+
+    if (planBudget && totalPlanTokens >= Math.floor(planBudget * softRatio)) {
+      this.createNonBlockingDecisionIfMissing({
+        planId: autonomy.planId,
+        planRevisionId: autonomy.planRevisionId,
+        question: `Plan ${autonomy.planId} is nearing its token budget`,
+        rationale: `Plan has consumed ${totalPlanTokens} tokens against a budget of ${planBudget}.`,
+        recommendation: "Review budget burn before approving more autonomous work.",
+        affectedScope: ["budget", "autonomous_mode"]
+      });
+    }
+    if (planBudget && totalPlanTokens > planBudget) {
+      this.createBlockingDecisionIfMissing({
+        planId: autonomy.planId,
+        planRevisionId: autonomy.planRevisionId,
+        question: `Plan ${autonomy.planId} exceeded its token budget`,
+        rationale: `Plan consumed ${totalPlanTokens} tokens against a hard limit of ${planBudget}.`,
+        recommendation: "Resolve this budget decision before resuming autonomous execution.",
+        affectedScope: ["budget", "autonomous_mode"]
+      });
+      if (autonomy.status === "executing") {
+        await this.pauseAutonomy({ reason: "Plan budget exceeded" });
+      }
+    }
+  }
+
+  private createBlockingDecisionIfMissing(params: {
+    planId: string | null;
+    planRevisionId: string | null;
+    relatedTaskId?: string | null;
+    relatedTrancheId?: string | null;
+    question: string;
+    rationale: string;
+    recommendation: string;
+    affectedScope: string[];
+  }): DecisionPointRecord | null {
+    if (!params.planId) {
+      return null;
+    }
+    const existing = this.db
+      .listDecisionPoints(params.planId)
+      .find(
+        (decision) =>
+          decision.status === "open" &&
+          decision.question === params.question &&
+          decision.relatedTaskId === (params.relatedTaskId ?? null) &&
+          decision.relatedTrancheId === (params.relatedTrancheId ?? null)
+      );
+    if (existing) {
+      return existing;
+    }
+    const decision: DecisionPointRecord = {
+      id: createId("decision"),
+      planId: params.planId,
+      planRevisionId: params.planRevisionId,
+      relatedTaskId: params.relatedTaskId ?? null,
+      relatedTrancheId: params.relatedTrancheId ?? null,
+      question: params.question,
+      rationale: params.rationale,
+      recommendation: params.recommendation,
+      alternatives: [],
+      affectedScope: params.affectedScope,
+      blocking: true,
+      status: "open",
+      disposition: null,
+      createdAt: nowIso(),
+      updatedAt: nowIso()
+    };
+    this.db.insertDecisionPoint(decision);
+    if (decision.relatedTrancheId) {
+      const tranche = this.db.getExecutionTranche(decision.relatedTrancheId);
+      if (tranche) {
+        tranche.state = "blocked";
+        tranche.updatedAt = nowIso();
+        this.db.updateExecutionTranche(tranche);
+      }
+    }
+    return decision;
+  }
+
+  private createNonBlockingDecisionIfMissing(params: {
+    planId: string | null;
+    planRevisionId: string | null;
+    relatedTaskId?: string | null;
+    relatedTrancheId?: string | null;
+    question: string;
+    rationale: string;
+    recommendation: string;
+    affectedScope: string[];
+  }): DecisionPointRecord | null {
+    if (!params.planId) {
+      return null;
+    }
+    const existing = this.db
+      .listDecisionPoints(params.planId)
+      .find(
+        (decision) =>
+          decision.status === "open" &&
+          decision.question === params.question &&
+          decision.relatedTaskId === (params.relatedTaskId ?? null) &&
+          decision.relatedTrancheId === (params.relatedTrancheId ?? null)
+      );
+    if (existing) {
+      return existing;
+    }
+    const decision: DecisionPointRecord = {
+      id: createId("decision"),
+      planId: params.planId,
+      planRevisionId: params.planRevisionId,
+      relatedTaskId: params.relatedTaskId ?? null,
+      relatedTrancheId: params.relatedTrancheId ?? null,
+      question: params.question,
+      rationale: params.rationale,
+      recommendation: params.recommendation,
+      alternatives: [],
+      affectedScope: params.affectedScope,
+      blocking: false,
+      status: "open",
+      disposition: null,
+      createdAt: nowIso(),
+      updatedAt: nowIso()
+    };
+    this.db.insertDecisionPoint(decision);
+    return decision;
+  }
+
+  private hasOpenBlockingDecision(planId: string, trancheId: string | null): boolean {
+    return this.db.listDecisionPoints(planId).some((decision) => {
+      if (decision.status !== "open" || !decision.blocking) {
+        return false;
+      }
+      if (!decision.relatedTrancheId) {
+        return trancheId === null;
+      }
+      return decision.relatedTrancheId === trancheId;
+    });
+  }
+
+  private getPlanTokenTotals(planId: string): { totalTokens: number; inputTokens: number; cachedInputTokens: number; outputTokens: number } {
+    return this.db.listTasks().filter((task) => task.planId === planId).reduce(
+      (accumulator, task) => ({
+        totalTokens: accumulator.totalTokens + task.totalTokens,
+        inputTokens: accumulator.inputTokens + task.inputTokens,
+        cachedInputTokens: accumulator.cachedInputTokens + task.cachedInputTokens,
+        outputTokens: accumulator.outputTokens + task.outputTokens
+      }),
+      { totalTokens: 0, inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 }
+    );
+  }
+
+  private isAutonomousTask(task: TaskRecord): boolean {
+    const autonomy = this.db.getAutonomyState();
+    return Boolean(task.planId && task.planRevisionId && autonomy.mode === "autonomous" && autonomy.planId === task.planId);
+  }
+
+  private firstPlanIdForBatch(batch: MergeBatchRecord): string | null {
+    const proposal = batch.proposalIds.map((proposalId) => this.db.getProposal(proposalId)).find(Boolean);
+    return proposal?.planId ?? null;
+  }
+
+  private firstPlanRevisionIdForBatch(batch: MergeBatchRecord): string | null {
+    const proposal = batch.proposalIds.map((proposalId) => this.db.getProposal(proposalId)).find(Boolean);
+    return proposal?.planRevisionId ?? null;
+  }
+
+  private firstTrancheIdForBatch(batch: MergeBatchRecord): string | null {
+    const proposal = batch.proposalIds.map((proposalId) => this.db.getProposal(proposalId)).find(Boolean);
+    return proposal?.trancheId ?? null;
+  }
+
+  private getBatchExecutionPolicy(batch: MergeBatchRecord): PlanRevisionRecord["executionPolicy"] | null {
+    const proposal = batch.proposalIds.map((proposalId) => this.db.getProposal(proposalId)).find(Boolean);
+    if (!proposal?.planRevisionId) {
+      return null;
+    }
+    return this.requirePlanRevision(proposal.planRevisionId).executionPolicy;
   }
 
   private normalizeRepoPath(repoPath: string): string {
@@ -1119,6 +2009,14 @@ export class Orchestrator {
       proposal.state = state;
       proposal.updatedAt = nowIso();
       this.db.updateProposal(proposal);
+      if (proposal.trancheId) {
+        const tranche = this.db.getExecutionTranche(proposal.trancheId);
+        if (tranche) {
+          tranche.state = state === "applied" ? "completed" : state === "conflicted" ? "blocked" : tranche.state;
+          tranche.updatedAt = nowIso();
+          this.db.updateExecutionTranche(tranche);
+        }
+      }
     }
   }
 
@@ -1136,6 +2034,46 @@ export class Orchestrator {
       throw new Error(`Unknown proposal ${proposalId}`);
     }
     return proposal;
+  }
+
+  private requireIntake(intakeId: string): IntakeRecord {
+    const intake = this.db.getIntake(intakeId);
+    if (!intake) {
+      throw new Error(`Unknown intake ${intakeId}`);
+    }
+    return intake;
+  }
+
+  private requirePlan(planId: string): PlanRecord {
+    const plan = this.db.getPlan(planId);
+    if (!plan) {
+      throw new Error(`Unknown plan ${planId}`);
+    }
+    return plan;
+  }
+
+  private requirePlanRevision(planRevisionId: string): PlanRevisionRecord {
+    const revision = this.db.getPlanRevision(planRevisionId);
+    if (!revision) {
+      throw new Error(`Unknown plan revision ${planRevisionId}`);
+    }
+    return revision;
+  }
+
+  private requireDecisionPoint(decisionPointId: string): DecisionPointRecord {
+    const decision = this.db.getDecisionPoint(decisionPointId);
+    if (!decision) {
+      throw new Error(`Unknown decision point ${decisionPointId}`);
+    }
+    return decision;
+  }
+
+  private requireExecutionTranche(trancheId: string): ExecutionTrancheRecord {
+    const tranche = this.db.getExecutionTranche(trancheId);
+    if (!tranche) {
+      throw new Error(`Unknown execution tranche ${trancheId}`);
+    }
+    return tranche;
   }
 
   private requireObjection(objectionId: string): ObjectionRecord {

@@ -11,6 +11,10 @@ async function main(): Promise<void> {
   const client = new ApiClient(`http://${config.daemonHost}:${config.daemonPort}`);
   const [command, subcommand, ...rest] = process.argv.slice(2);
 
+  async function readJsonFile(filePath: string): Promise<unknown> {
+    return JSON.parse(await (await import("node:fs/promises")).readFile(path.resolve(filePath), "utf8"));
+  }
+
   if (command === "daemon" && subcommand === "start") {
     const orchestrator = await createOrchestrator(repoRoot);
     const server = new OrchestratorHttpServer(orchestrator, config.daemonHost, config.daemonPort);
@@ -33,6 +37,99 @@ async function main(): Promise<void> {
 
   if (command === "daemon" && subcommand === "status") {
     console.log(JSON.stringify(await client.get("/api/health"), null, 2));
+    return;
+  }
+
+  if (command === "autonomy" && subcommand === "show") {
+    console.log(JSON.stringify(await client.get("/api/autonomy"), null, 2));
+    return;
+  }
+
+  if (command === "autonomy" && subcommand === "pause") {
+    console.log(JSON.stringify(await client.post("/api/autonomy/pause", { reason: rest.join(" ").trim() || undefined }), null, 2));
+    return;
+  }
+
+  if (command === "autonomy" && subcommand === "resume") {
+    console.log(JSON.stringify(await client.post("/api/autonomy/resume"), null, 2));
+    return;
+  }
+
+  if (command === "intake" && subcommand === "create") {
+    const [repoPath = repoRoot, ...briefParts] = rest;
+    console.log(
+      JSON.stringify(await client.post("/api/intakes", { repoPath: path.resolve(repoPath), brief: briefParts.join(" ").trim() }), null, 2)
+    );
+    return;
+  }
+
+  if (command === "intake" && subcommand === "list") {
+    console.log(JSON.stringify(await client.get("/api/intakes"), null, 2));
+    return;
+  }
+
+  if (command === "plan" && subcommand === "list") {
+    console.log(JSON.stringify(await client.get("/api/plans"), null, 2));
+    return;
+  }
+
+  if (command === "plan" && subcommand === "show") {
+    console.log(JSON.stringify(await client.get(`/api/plans/${rest[0]}`), null, 2));
+    return;
+  }
+
+  if (command === "plan" && subcommand === "create") {
+    const [intakeId = "", payloadPath = ""] = rest;
+    const payload = (await readJsonFile(payloadPath)) as Record<string, unknown>;
+    console.log(JSON.stringify(await client.post("/api/plans", { intakeId, ...payload }), null, 2));
+    return;
+  }
+
+  if (command === "plan" && subcommand === "revise") {
+    const [planId = "", payloadPath = ""] = rest;
+    const payload = await readJsonFile(payloadPath);
+    console.log(JSON.stringify(await client.post(`/api/plans/${planId}/revisions`, payload), null, 2));
+    return;
+  }
+
+  if (command === "plan" && subcommand === "make-it-so") {
+    const [planId = "", revisionId = ""] = rest;
+    console.log(JSON.stringify(await client.post(`/api/plans/${planId}/make-it-so`, { revisionId: revisionId || undefined }), null, 2));
+    return;
+  }
+
+  if (command === "decision" && subcommand === "list") {
+    console.log(JSON.stringify(await client.get("/api/decision-points"), null, 2));
+    return;
+  }
+
+  if (command === "decision" && subcommand === "show") {
+    console.log(JSON.stringify(await client.get(`/api/decision-points/${rest[0]}`), null, 2));
+    return;
+  }
+
+  if (command === "decision" && subcommand === "resolve") {
+    const [decisionId = "", ...dispositionParts] = rest;
+    console.log(
+      JSON.stringify(
+        await client.post(`/api/decision-points/${decisionId}/resolve-decision`, {
+          disposition: dispositionParts.join(" ").trim() || "Resolved from CLI",
+          reopenAffectedWork: true
+        }),
+        null,
+        2
+      )
+    );
+    return;
+  }
+
+  if (command === "bundle" && subcommand === "show") {
+    console.log(JSON.stringify(await client.get(`/api/instruction-bundles?id=${encodeURIComponent(rest[0] ?? "")}`), null, 2));
+    return;
+  }
+
+  if (command === "bundle" && subcommand === "manager") {
+    console.log(JSON.stringify(await client.get(`/api/manager-bundle?repoPath=${encodeURIComponent(path.resolve(rest[0] ?? repoRoot))}`), null, 2));
     return;
   }
 

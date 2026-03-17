@@ -9,6 +9,35 @@ This file defines the canonical terms used by the orchestrator codebase.
   - Canonical code type: `TaskRecord`.
   - Valid task types: `implement`, `review`, `merge`.
 
+- `intake`
+  - A persisted vague brief captured before detailed planning.
+  - Canonical code type: `IntakeRecord`.
+
+- `plan`
+  - A persisted execution plan linked to an intake and repository.
+  - Canonical code type: `PlanRecord`.
+
+- `plan revision`
+  - An immutable version of a plan used for approval and execution.
+  - Canonical code type: `PlanRevisionRecord`.
+
+- `decision point`
+  - A persisted question or exception that may block some or all work until disposition.
+  - Canonical code type: `DecisionPointRecord`.
+
+- `execution tranche`
+  - A planned implementation slice that can launch one orchestrated implement task.
+  - Canonical code type: `ExecutionTrancheRecord`.
+  - Canonical ordering field: `position`.
+
+- `instruction bundle`
+  - The canonical ordered prompt inputs for a manager or worker role.
+  - Canonical code type: `InstructionBundleRecord`.
+
+- `budget policy`
+  - The token-spend limits applied to a plan and its tasks.
+  - Canonical code type: `BudgetPolicy`.
+
 - `proposal`
   - A reviewable change handoff produced by an implement task.
   - Canonical code type: `ProposalRecord`.
@@ -49,6 +78,11 @@ This file defines the canonical terms used by the orchestrator codebase.
   - The recorded token consumption for a task run.
   - Canonical fields: `inputTokens`, `cachedInputTokens`, `outputTokens`, `totalTokens`.
 
+- `autonomous mode`
+  - The orchestrator execution mode that continues from an approved plan with exceptions-only pauses.
+  - Canonical code type: `AutonomyStateRecord`.
+  - Valid modes: `manual`, `autonomous`.
+
 ## State Terms
 
 - `task state`
@@ -62,6 +96,22 @@ This file defines the canonical terms used by the orchestrator codebase.
 - `merge batch state`
   - The lifecycle state for a merge batch.
   - Valid values: `waiting`, `ready`, `verifying`, `applying`, `applied`, `conflicted`, `abandoned`.
+
+- `plan state`
+  - The lifecycle state for a plan.
+  - Valid values: `draft`, `approved`, `executing`, `paused`, `completed`, `aborted`.
+
+- `decision point state`
+  - The lifecycle state for a decision point.
+  - Valid values: `open`, `resolved`, `overruled`.
+
+- `execution tranche state`
+  - The lifecycle state for an execution tranche.
+  - Valid values: `planned`, `queued`, `running`, `blocked`, `completed`, `failed`, `cancelled`.
+
+- `autonomy state`
+  - The high-level execution state for autonomous mode.
+  - Valid values: `idle`, `planning`, `executing`, `paused`, `completed`.
 
 ## Canonical Handoff And Challenge Terms
 
@@ -79,3 +129,6 @@ This file defines the canonical terms used by the orchestrator codebase.
 
 - `canon refresh`
   - A worker event showing that canon versions were re-read and reassessed during task execution.
+
+- `platform doctrine`
+  - The built-in engineering doctrine derived from this repository’s `AGENTS.md` and injected into orchestrated prompts.

@@ -4,14 +4,27 @@ Codex Orchestrator is a local-first multi-agent task runner for Codex.
 
 It exists to let one manager agent coordinate several worker sessions against one or more local Git repositories without turning the workflow into chaos.
 
+The normal operating model is still:
+- a human sits in an interactive Codex session
+- that manager session uses MCP to steer the orchestrator
+- the orchestrator handles delegation, review, merge, canon, recovery, and budget tracking
+
+The orchestrator now also has an `autonomous mode`:
+- the human and manager collaborate on a plan
+- the human approves that plan with `Make it so`
+- the orchestrator advances approved tranches with exceptions-only pauses
+
 It gives you:
 - a daemon that owns scheduling, persistence, worktrees, merge execution, and recovery state
 - a CLI for humans
-- an HTTP API plus a basic dashboard
+- an HTTP API plus a control-room dashboard
 - an MCP server for manager agents
 - stable Git handoff through `taskRef` and `headCommit`
 - shared project canon through `MISSION.md`, `PLAN.md`, `DECISIONS.md`, `ARCHITECTURE.md`, and generated `CANON_INDEX.json`
 - objection handling, so workers can challenge bad direction instead of blindly carrying it out
+- persisted planning through `intake`, `plan`, `plan revision`, `decision point`, and `execution tranche`
+- built-in platform doctrine derived from this repository's `AGENTS.md`
+- token budgets and autonomous execution guards
 
 This is a local development tool. It is not a hosted service, not a distributed orchestrator, and not a production CI system.
 
@@ -26,10 +39,20 @@ Typical use:
 - approve the proposal
 - let a `merge` task verify and apply the result
 
+Autonomous use:
+- create an `intake` from a vague brief
+- create or revise a `plan`
+- review the control room, canon, and decision points
+- approve the plan with `Make it so`
+- let the orchestrator drive tranches through implement, review, and merge
+
 The orchestrator keeps:
 - task state
 - session state
 - token usage
+- plan state
+- decision points
+- instruction bundles
 - objections
 - merge batches
 - repo locks
@@ -174,10 +197,15 @@ In your browser:
 http://127.0.0.1:4318/
 ```
 
-You should see a dashboard with:
+You should see a control room with:
+- autonomy mode and plan state
+- current brief
+- current plan and plan revision
+- open decision points
 - scheduler capacity
 - running counts
 - token totals
+- active tranches
 - task table
 - proposals
 - merge batches
@@ -299,6 +327,93 @@ node dist/src/cli.js merge list
 node dist/src/cli.js merge force <merge-batch-id>
 ```
 
+## Autonomous Workflow
+
+Autonomous mode is additive. It does not replace the normal MCP-managed workflow.
+
+The usual sequence is:
+
+1. capture an `intake`
+2. draft a `plan`
+3. review or revise the generated `plan revision`
+4. resolve any blocking `decision point`
+5. approve the plan with `Make it so`
+6. let the orchestrator advance tranches in plan order
+
+### Create An Intake
+
+```bash
+node dist/src/cli.js intake create /path/to/repo "Build a simple internal admin tool from this vague brief"
+```
+
+### List Intakes
+
+```bash
+node dist/src/cli.js intake list
+```
+
+### Create A Plan
+
+Create a JSON file such as `plan.json`:
+
+```json
+{
+  "intakeId": "intake_...",
+  "goal": "Ship the first admin-tool slice",
+  "summary": "Initial autonomous plan",
+  "successCriteria": ["A working route exists", "Tests pass"],
+  "scopeBoundaries": ["No auth provider work yet"],
+  "architectureDirection": "Prefer direct code in the natural module",
+  "tranches": [
+    {
+      "title": "First slice",
+      "goal": "Implement the first route",
+      "fileScope": ["src/routes/**", "tests/routes/**"]
+    }
+  ]
+}
+```
+
+Then create the plan:
+
+```bash
+node dist/src/cli.js plan create plan.json
+```
+
+### Show A Plan
+
+```bash
+node dist/src/cli.js plan show <plan-id>
+```
+
+### Revise A Plan
+
+```bash
+node dist/src/cli.js plan revise <plan-id> revised-plan.json
+```
+
+### Approve With Make It So
+
+```bash
+node dist/src/cli.js plan make-it-so <plan-id> <plan-revision-id>
+```
+
+### Inspect And Resolve Decision Points
+
+```bash
+node dist/src/cli.js decision list [plan-id]
+node dist/src/cli.js decision show <decision-id>
+node dist/src/cli.js decision resolve <decision-id> "Use the direct design and continue"
+```
+
+### Pause Or Resume Autonomous Mode
+
+```bash
+node dist/src/cli.js autonomy show
+node dist/src/cli.js autonomy pause "Stopping for manual inspection"
+node dist/src/cli.js autonomy resume
+```
+
 ## Handling Objections
 
 Workers can raise:
@@ -326,6 +441,14 @@ node dist/src/cli.js objection resolve <objection-id> "Agreed. Reduce scope and 
 ```
 
 By default the CLI resolves the objection and reopens the task.
+
+Decision points are broader than objections. They can also come from:
+- planning gaps
+- review findings
+- merge verification
+- budget or policy breaches
+
+Blocking decision points can pause autonomous mode or a specific tranche.
 
 ## Session And Recovery Operations
 
@@ -366,11 +489,14 @@ The canon files are:
 - `PLAN.md`
 - `DECISIONS.md`
 - `ARCHITECTURE.md`
+- `GLOSSARY.md`
 
 Generated metadata:
 - `CANON_INDEX.json`
 
 Workers read canon and may emit canon refresh events while running.
+
+The orchestrator also injects a built-in platform doctrine derived from this repository's `AGENTS.md`. That doctrine is always present in orchestrated manager, implement, review, and merge prompts, even when the target repo has its own local `AGENTS.md`.
 
 To inspect the current canon versions:
 
@@ -389,8 +515,12 @@ http://127.0.0.1:4318/
 ```
 
 It shows:
+- autonomy mode and current plan
+- current brief
+- decision points and objections
 - scheduler capacity and running counts
 - token totals
+- active tranches
 - recent tasks
 - proposals
 - merge batches
@@ -410,6 +540,21 @@ npm run mcp-server
 That starts the stdio MCP server.
 
 Exposed MCP tools include:
+- `create_intake`
+- `list_intakes`
+- `create_plan`
+- `list_plans`
+- `get_plan`
+- `create_plan_revision`
+- `make_it_so`
+- `list_decision_points`
+- `get_decision_point`
+- `resolve_decision_point`
+- `get_autonomy_state`
+- `pause_autonomy`
+- `resume_autonomy`
+- `get_instruction_bundle`
+- `build_manager_bundle`
 - `create_task`
 - `list_tasks`
 - `get_task`
@@ -434,9 +579,41 @@ The daemon also exposes a plain local HTTP API.
 
 Useful endpoints:
 - `GET /`
-  Dashboard
+  Control room
 - `GET /api/health`
   Health check
+- `GET /api/autonomy`
+  Autonomous mode state
+- `POST /api/autonomy/pause`
+  Pause autonomous mode
+- `POST /api/autonomy/resume`
+  Resume autonomous mode
+- `GET /api/intakes`
+  List intakes
+- `POST /api/intakes`
+  Create intake
+- `GET /api/plans`
+  List plans
+- `POST /api/plans`
+  Create plan
+- `GET /api/plans/:id`
+  Show plan with revisions, tranches, and decision points
+- `POST /api/plans/:id/revisions`
+  Create plan revision
+- `POST /api/plans/:id/make-it-so`
+  Approve plan revision and enter autonomous mode
+- `GET /api/decision-points`
+  List decision points
+- `POST /api/decision-points`
+  Create decision point
+- `GET /api/decision-points/:id`
+  Show decision point
+- `POST /api/decision-points/:id/resolve-decision`
+  Resolve decision point
+- `GET /api/instruction-bundles?id=<bundle-id>`
+  Show one instruction bundle
+- `GET /api/manager-bundle?repoPath=<repo-path>`
+  Build the manager instruction bundle for a repo
 - `GET /api/tasks`
   List tasks
 - `POST /api/tasks`

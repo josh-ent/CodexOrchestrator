@@ -1,7 +1,19 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { renderDashboard } from "../src/html.js";
-import type { MergeBatchRecord, ObjectionRecord, ProposalRecord, RepoLockRecord, SchedulerStatus, TaskRecord } from "../src/types.js";
+import type {
+  AutonomyStateRecord,
+  DecisionPointRecord,
+  ExecutionTrancheRecord,
+  IntakeRecord,
+  MergeBatchRecord,
+  ObjectionRecord,
+  PlanRecord,
+  ProposalRecord,
+  RepoLockRecord,
+  SchedulerStatus,
+  TaskRecord
+} from "../src/types.js";
 
 function task(partial: Partial<TaskRecord>): TaskRecord {
   return {
@@ -19,6 +31,9 @@ function task(partial: Partial<TaskRecord>): TaskRecord {
     urgent: partial.urgent ?? false,
     parentTaskId: partial.parentTaskId ?? null,
     proposalId: partial.proposalId ?? null,
+    planId: partial.planId ?? null,
+    planRevisionId: partial.planRevisionId ?? null,
+    trancheId: partial.trancheId ?? null,
     workerPid: partial.workerPid ?? null,
     worktreePath: partial.worktreePath ?? null,
     sessionId: partial.sessionId ?? null,
@@ -35,6 +50,8 @@ function task(partial: Partial<TaskRecord>): TaskRecord {
     refreshCount: partial.refreshCount ?? 0,
     canonVersionsSeen: partial.canonVersionsSeen ?? {},
     objectionState: partial.objectionState ?? "none",
+    instructionBundleId: partial.instructionBundleId ?? null,
+    blockingDecisionIds: partial.blockingDecisionIds ?? [],
     requiredVerification: partial.requiredVerification ?? [],
     contextData: partial.contextData ?? {},
     output: partial.output ?? null,
@@ -45,6 +62,15 @@ function task(partial: Partial<TaskRecord>): TaskRecord {
 }
 
 test("dashboard renders token totals and per-task token counts", () => {
+  const autonomy: AutonomyStateRecord = {
+    mode: "manual",
+    status: "idle",
+    planId: null,
+    planRevisionId: null,
+    pausedReason: null,
+    createdAt: "2026-03-16T00:00:00.000Z",
+    updatedAt: "2026-03-16T00:00:00.000Z"
+  };
   const scheduler: SchedulerStatus = {
     normalCapacity: 4,
     urgentCapacity: 1,
@@ -53,12 +79,25 @@ test("dashboard renders token totals and per-task token counts", () => {
     queuedByType: { implement: 0, review: 0, merge: 0 }
   };
   const html = renderDashboard({
+    autonomy,
     scheduler,
+    intakes: [] as IntakeRecord[],
+    plans: [] as PlanRecord[],
+    decisionPoints: [] as DecisionPointRecord[],
+    tranches: [] as ExecutionTrancheRecord[],
+    instructionBundles: [],
     tasks: [task({ id: "task_a", totalTokens: 120, inputTokens: 90, cachedInputTokens: 20, outputTokens: 30 })],
     proposals: [] as ProposalRecord[],
     objections: [] as ObjectionRecord[],
     mergeBatches: [] as MergeBatchRecord[],
-    repoLocks: [] as RepoLockRecord[]
+    repoLocks: [] as RepoLockRecord[],
+    canonDocs: {
+      "MISSION.md": "# Mission",
+      "PLAN.md": "# Plan",
+      "DECISIONS.md": "# Decisions",
+      "ARCHITECTURE.md": "# Architecture",
+      "GLOSSARY.md": "# Glossary"
+    }
   });
   assert.match(html, /Total Tokens/);
   assert.match(html, />120</);

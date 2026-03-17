@@ -1,13 +1,8 @@
-import type { MergeBatchRecord, ProposalRecord, TaskRecord } from "./types.js";
-
-export interface WorkerPromptBundle {
-  versions: Record<string, string>;
-  excerpts: Record<string, string>;
-}
+import type { InstructionBundleRecord, MergeBatchRecord, ProposalRecord, TaskRecord } from "./types.js";
 
 export function buildWorkerPrompt(params: {
   task: TaskRecord;
-  bundle: WorkerPromptBundle;
+  bundle: InstructionBundleRecord;
   proposal: ProposalRecord | null;
   batch: MergeBatchRecord | null;
   eventPath: string;
@@ -32,11 +27,10 @@ export function buildWorkerPrompt(params: {
     `Required verification commands: ${task.requiredVerification.join(" | ") || "(none)"}`,
     `Live event file: ${eventPath}`,
     "",
-    "Canonical doc versions:",
-    ...Object.entries(bundle.versions).map(([name, version]) => `- ${name}: ${version}`),
+    `Instruction bundle: ${bundle.id}`,
     "",
-    "Canonical docs:",
-    ...Object.entries(bundle.excerpts).flatMap(([name, content]) => [`## ${name}`, content, ""])
+    "Instruction sources, in order:",
+    ...bundle.sections.flatMap((section) => [`## ${section.title} [${section.source}]`, section.content, ""])
   ];
 
   if (proposal) {
@@ -82,6 +76,7 @@ export function buildWorkerPrompt(params: {
     "Final response rules:",
     "- Your final message must be a single JSON object and nothing else.",
     "- Include summary, doc_change_suggestions, concerns, formal_objection, and refreshes.",
+    "- Explicitly report what changed, what was removed or consolidated, and why the result is simpler.",
     "- For implement tasks also include acceptance_result, tests_run, known_risks, and followups.",
     "- For review tasks also include verdict, confidence, tests_run, assertions_checked, blocking_issues, and recommended_followup.",
     "- For merge tasks also include batch_summary, proposals_included, wait_reason, verification_commands, verification_result, apply_result, conflict_reason, and recommended_followup."

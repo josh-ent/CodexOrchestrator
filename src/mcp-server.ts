@@ -15,6 +15,75 @@ const client = new ApiClient(`http://${config.daemonHost}:${config.daemonPort}`)
 
 const tools = [
   {
+    name: "create_intake",
+    description: "Create a vague brief intake",
+    inputSchema: {
+      type: "object",
+      properties: {
+        repoPath: { type: "string" },
+        brief: { type: "string" }
+      },
+      required: ["repoPath", "brief"]
+    }
+  },
+  { name: "list_intakes", description: "List intakes", inputSchema: { type: "object", properties: {} } },
+  {
+    name: "create_plan",
+    description: "Create a plan and its initial revision",
+    inputSchema: {
+      type: "object",
+      properties: {
+        intakeId: { type: "string" },
+        goal: { type: "string" }
+      },
+      required: ["intakeId", "goal"]
+    }
+  },
+  { name: "list_plans", description: "List plans", inputSchema: { type: "object", properties: {} } },
+  {
+    name: "get_plan",
+    description: "Get plan details by id",
+    inputSchema: { type: "object", properties: { planId: { type: "string" } }, required: ["planId"] }
+  },
+  {
+    name: "create_plan_revision",
+    description: "Create a new plan revision",
+    inputSchema: { type: "object", properties: { planId: { type: "string" } }, required: ["planId"] }
+  },
+  {
+    name: "make_it_so",
+    description: "Approve a plan revision and enter autonomous mode",
+    inputSchema: { type: "object", properties: { planId: { type: "string" }, revisionId: { type: "string" } }, required: ["planId"] }
+  },
+  { name: "list_decision_points", description: "List decision points", inputSchema: { type: "object", properties: { planId: { type: "string" } } } },
+  {
+    name: "get_decision_point",
+    description: "Get decision point by id",
+    inputSchema: { type: "object", properties: { decisionPointId: { type: "string" } }, required: ["decisionPointId"] }
+  },
+  {
+    name: "resolve_decision_point",
+    description: "Resolve a decision point",
+    inputSchema: { type: "object", properties: { decisionPointId: { type: "string" }, disposition: { type: "string" } }, required: ["decisionPointId", "disposition"] }
+  },
+  { name: "get_autonomy_state", description: "Get autonomous mode state", inputSchema: { type: "object", properties: {} } },
+  {
+    name: "pause_autonomy",
+    description: "Pause autonomous mode",
+    inputSchema: { type: "object", properties: { reason: { type: "string" } } }
+  },
+  { name: "resume_autonomy", description: "Resume autonomous mode", inputSchema: { type: "object", properties: {} } },
+  {
+    name: "get_instruction_bundle",
+    description: "Get instruction bundle by id",
+    inputSchema: { type: "object", properties: { bundleId: { type: "string" } }, required: ["bundleId"] }
+  },
+  {
+    name: "build_manager_bundle",
+    description: "Build a manager instruction bundle for a repository",
+    inputSchema: { type: "object", properties: { repoPath: { type: "string" } }, required: ["repoPath"] }
+  },
+  {
     name: "create_task",
     description: "Create an implement or review task",
     inputSchema: {
@@ -78,6 +147,43 @@ function respond(payload: unknown): void {
 
 async function handleToolCall(name: string, args: Record<string, unknown> | undefined): Promise<unknown> {
   switch (name) {
+    case "create_intake":
+      return await client.post("/api/intakes", args);
+    case "list_intakes":
+      return await client.get("/api/intakes");
+    case "create_plan":
+      return await client.post("/api/plans", args);
+    case "list_plans":
+      return await client.get("/api/plans");
+    case "get_plan":
+      return await client.get(`/api/plans/${String(args?.planId ?? "")}`);
+    case "create_plan_revision": {
+      const { planId, ...rest } = args ?? {};
+      return await client.post(`/api/plans/${String(planId ?? "")}/revisions`, rest);
+    }
+    case "make_it_so":
+      return await client.post(`/api/plans/${String(args?.planId ?? "")}/make-it-so`, { revisionId: args?.revisionId });
+    case "list_decision_points":
+      return await client.get(
+        `/api/decision-points${args?.planId ? `?planId=${encodeURIComponent(String(args.planId))}` : ""}`
+      );
+    case "get_decision_point":
+      return await client.get(`/api/decision-points/${String(args?.decisionPointId ?? "")}`);
+    case "resolve_decision_point":
+      return await client.post(`/api/decision-points/${String(args?.decisionPointId ?? "")}/resolve-decision`, {
+        disposition: String(args?.disposition ?? ""),
+        reopenAffectedWork: true
+      });
+    case "get_autonomy_state":
+      return await client.get("/api/autonomy");
+    case "pause_autonomy":
+      return await client.post("/api/autonomy/pause", { reason: args?.reason });
+    case "resume_autonomy":
+      return await client.post("/api/autonomy/resume");
+    case "get_instruction_bundle":
+      return await client.get(`/api/instruction-bundles?id=${encodeURIComponent(String(args?.bundleId ?? ""))}`);
+    case "build_manager_bundle":
+      return await client.get(`/api/manager-bundle?repoPath=${encodeURIComponent(String(args?.repoPath ?? ""))}`);
     case "create_task":
       return await client.post("/api/tasks", args);
     case "list_tasks":

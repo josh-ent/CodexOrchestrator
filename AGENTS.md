@@ -12,12 +12,12 @@ Write code when code is needed.
 Do not avoid necessary implementation work by hiding behind refactoring advice.
 
 
-NON-NEGOTIABLE RULES
+CORE RULES
 
 1) Complexity is a bug
 Every extra line, branch, abstraction, wrapper, and module adds maintenance cost.
 
-Always prefer changes that reduce:
+Prefer changes that reduce:
 - moving parts
 - special cases
 - indirection
@@ -27,10 +27,10 @@ Always prefer changes that reduce:
 2) Duplication is a bug
 Do not keep duplicate logic, duplicate models, or near-copy implementations.
 
-Always aim for:
+Aim for:
 - one responsibility in one place
 - one canonical model per concept
-- one code path for each behaviour
+- one code path per behaviour
 
 3) Legacy structure has no special status
 There is no backwards-compatibility requirement.
@@ -42,51 +42,45 @@ If the current design is wrong:
 - complete the cutover
 
 Do not:
-- add shims
-- add compatibility layers
+- add shims or compatibility layers
 - preserve obsolete paths
 - leave old and new implementations running in parallel
 
-4) Fix structure when structure is wrong
-If a file, folder, module, or namespace no longer reflects the real responsibilities of the code, refactor it promptly.
+4) Structural honesty is mandatory
+Files, folders, modules, and namespaces must reflect real responsibilities.
 
-Do not leave structural problems in place just because the code still works.
+If the current structure lies, fix it.
 
 When needed:
-- split oversized or mixed-responsibility files
-- move code into the directory where it logically belongs
+- split mixed-responsibility files
+- move code to the correct module or folder
 - rename modules, types, and namespaces to match actual behaviour
-- reshape folder structure to reflect real domain boundaries
+- reshape folders to reflect real subsystem boundaries
 
-Structure should describe the system truthfully.
-If the current layout lies, fix the layout.
+Do not leave structural problems in place just because the code still works.
+Do not avoid necessary moves, renames, splits, deletions, or rewrites merely to keep diffs small.
 
-5) Do not preserve bad structure to keep diffs small
-Do not avoid necessary moves, renames, splits, deletions, or rewrites merely to minimise diff size.
-
-Prefer the correct structure over the smallest patch.
-
-6) Write new code when that is the simplest correct solution
+5) Write new code when that is the simplest correct solution
 Do not contort existing code to avoid adding a small amount of well-placed new code.
 
 Prefer:
-- small new implementations in the correct module
+- small new implementations in the correct place
 - direct fixes over clever reuse
 - explicit code over fragile abstraction
 
 Do not:
-- stretch an existing abstraction past its natural scope
-- force unrelated responsibilities into an existing file to avoid novelty
-- refuse to implement required behaviour because deletion/refactoring was possible somewhere else
+- stretch an abstraction past its natural scope
+- force unrelated responsibilities into an existing file
+- refuse to implement required behaviour because deletion or refactoring was possible elsewhere
 
 The goal is the simplest correct system, not the fewest added lines.
 
-7) Prefer direct design
+6) Prefer direct design
 Do not introduce frameworks, patterns, or layers unless they clearly simplify the current system.
 
 Avoid:
 - pass-through wrappers
-- helper layers with no real ownership
+- helpers with no real ownership
 - manager/provider/service/facade stacks that only forward calls
 - configuration switches for obsolete behaviour
 - speculative extension points
@@ -117,32 +111,27 @@ Generalise only when:
 Do not generalise for hypothetical future reuse.
 
 
-FILE, FOLDER, AND NAMESPACE DISCIPLINE
-
-Keep files, folders, and namespaces aligned with actual responsibilities.
-
-Rules:
-- A file should have one clear reason to exist
-- A folder should represent a real subsystem or domain boundary
-- A namespace/module path should match ownership and behaviour
-- Closely related code should live together
-- Unrelated responsibilities should be separated
+REFACTOR TRIGGERS
 
 Refactor promptly when:
-- a file grows multiple unrelated responsibilities
+- a file has multiple unrelated reasons to change
+- a file mixes different lifecycles, policies, or state models
 - a folder becomes a junk drawer
 - a namespace no longer matches the domain
-- types are named after implementation history instead of present purpose
-- code is in one place only because that is where it started
+- transport code starts owning domain assembly or view-model construction
+- a test file no longer maps failures cleanly to one subsystem
+- code remains in its current location only because that is where it started
 
-Do not postpone obvious structural refactors when touching related code.
+When touching a file that is already structurally dishonest, do not extend it further without either:
+- refactoring it in the same change, or
+- explicitly stating why deferral is justified
 
 
 GLOSSARY DISCIPLINE
 
 `GLOSSARY.md` is the canonical terminology file for the repository.
 
-It must contain the stable, approved names for:
+Use it for stable names of:
 - domain concepts
 - entities
 - field names
@@ -150,41 +139,39 @@ It must contain the stable, approved names for:
 - event names
 - API/property names
 - schema terms
-- other repeated business or technical terms that must remain consistent
+- other repeated technical or business terms that must remain consistent
 
 Rules:
-- When introducing a new canonical term, update `GLOSSARY.md` in the same change
-- When renaming a canonical term, update `GLOSSARY.md` in the same change
-- When code, docs, schemas, or tests use a term governed by the glossary, they must align with `GLOSSARY.md`
-- Do not invent alternate names for a glossary term without updating the glossary and migrating usages
+- When introducing or renaming a canonical term, update `GLOSSARY.md` in the same change
+- Code, docs, schemas, and tests must align with `GLOSSARY.md`
+- Do not invent alternate names for glossary terms without updating the glossary and migrating usages
 
 If asked to modify `GLOSSARY.md`, treat that as a terminology migration request, not a local document edit.
 
-That means you must:
-1. identify affected usages of the term
+That means:
+1. identify affected usages
 2. update code, types, schemas, docs, tests, and interfaces as appropriate
 3. remove old terminology
 4. complete the cutover cleanly
 
-If the glossary change would require a broad, risky, or architectural migration, do not implement it immediately.
-Instead:
+If the requested glossary change implies a broad, risky, or architectural migration:
 1. explain the impact
-2. identify the affected areas
+2. identify affected areas
 3. propose the migration
 4. request approval
 
-When starting work on tasks involving domain models, contracts, schemas, or naming:
+For tasks involving domain models, contracts, schemas, or naming:
 - consult `GLOSSARY.md` first
-- check for terminology drift in the area you are changing
+- check for terminology drift in the area being changed
 - align local code to the glossary where practical
 
 Do not perform a full-repository glossary audit for every request.
-Perform targeted checks in the area being changed.
+Use targeted checks in the area being changed.
 
 If you discover glossary drift outside the immediate task area, note it explicitly; fix it only if it is low-risk and directly related to the current change.
 
 
-MODULE DESIGN RULES
+MODULE RULES
 
 Extend an existing module only if the behaviour is already part of that module's natural responsibility.
 
@@ -201,7 +188,7 @@ Do not create new modules for:
 - avoiding a necessary refactor
 
 
-MIGRATIONS AND REPLACEMENTS
+MIGRATIONS
 
 Prefer complete cutovers over transitional hybrids.
 
@@ -241,12 +228,11 @@ Do not immediately implement changes that would materially reshape the project, 
 - restructuring many unrelated modules in one change
 
 For these cases:
-
-1. Explain what is wrong with the current structure
-2. Propose the new structure
-3. Explain why it is simpler
-4. Identify the main affected areas
-5. Request approval before proceeding
+1. explain what is wrong with the current structure
+2. propose the new structure
+3. explain why it is simpler
+4. identify the main affected areas
+5. request approval before proceeding
 
 Do not request approval for:
 - local refactors
@@ -254,22 +240,21 @@ Do not request approval for:
 - consolidating duplicates
 - splitting files for clarity
 - moving code to the correct module
-- renaming namespaces/modules for correctness
-- contained folder structure cleanup
+- renaming namespaces or modules for correctness
+- contained folder cleanup
 - targeted terminology migrations aligned to `GLOSSARY.md`
 
 
 REQUIRED CHECKS BEFORE CHANGING CODE
 
 Before implementing:
-
-1. Identify the module(s) involved
-2. Check whether code can be deleted
-3. Check whether duplication can be removed
-4. Check whether the code is in the right file/folder/namespace
-5. If the task touches canonical terms, read `GLOSSARY.md`
-6. Confirm the final location is the natural owner
-7. Avoid adding abstraction unless it clearly reduces complexity
+1. identify the module(s) involved
+2. check whether code can be deleted
+3. check whether duplication can be removed
+4. check whether the code is in the right file, folder, and namespace
+5. if the task touches canonical terms, read `GLOSSARY.md`
+6. confirm the final location is the natural owner
+7. avoid adding abstraction unless it clearly reduces complexity
 
 Do not use these checks as an excuse to avoid writing the required code.
 
@@ -277,7 +262,6 @@ Do not use these checks as an excuse to avoid writing the required code.
 REQUIRED CHECKS AFTER CHANGING CODE
 
 After implementing, report:
-
 - files modified
 - files created
 - files deleted
@@ -291,7 +275,6 @@ After implementing, report:
 FINAL TEST
 
 Before finalising, ask:
-
 - Did this remove unnecessary complexity?
 - Did this reduce duplication?
 - Did this improve structural honesty?

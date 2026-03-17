@@ -74,6 +74,8 @@ test("mcp server exposes scheduler and session tools", async () => {
     const listResponse = responses.find((response) => (response as { id?: number }).id === 2) as { result?: { tools?: Array<{ name: string }> } };
     assert.ok(listResponse.result?.tools?.some((tool) => tool.name === "get_session_state"));
     assert.ok(listResponse.result?.tools?.some((tool) => tool.name === "get_recovery_status"));
+    assert.ok(listResponse.result?.tools?.some((tool) => tool.name === "create_intake"));
+    assert.ok(listResponse.result?.tools?.some((tool) => tool.name === "make_it_so"));
 
     const schedulerResponse = responses.find((response) => (response as { id?: number }).id === 3) as {
       result?: { content?: Array<{ text: string }> };
